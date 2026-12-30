@@ -1,0 +1,208 @@
+namespace agy_jump;
+
+// Remote command execution proxy (`agy-jump-exec`).
+// Connects to the session's `exec.sock` on agy-jump-host, streams stdout/stderr live,
+// forwards stdin, relays SIGINT/SIGTERM/SIGHUP to the remote process group, and
+// exits with the remote command's exact exit code.
+
+pub fn run_exec_proxy(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Unix,
+    std.sys.Net,
+    std.sys.Stdio,
+    std.sys.Signals,
+    std.sys.Process,
+    std.tasks.Tasks,
+    std.os.Libc,
+    Posix,
+} {
+    std.sys.Process.ignore_sigpipe()
+
+    let sock_path = std.sys.Env.var("AGY_JUMP_EXEC_SOCK") ?? ""
+    let remote_cwd = std.sys.Env.var("AGY_JUMP_REMOTE_CWD") ?? ""
+    let payload_b64 = ""
+    let cmd_parts: Vec<str> = []
+
+    let i: u64 = 0
+    let after_dd = false
+    while i < args.len() {
+        let a = args[i]
+        if after_dd {
+            cmd_parts.push(a.clone())
+            i += 1
+            continue
+        }
+        if a == "--" {
+            after_dd = true
+            i += 1
+            continue
+        }
+        if a == "--sock" && i + 1 < args.len() {
+            sock_path = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a.starts_with("--sock=") {
+            sock_path = a[7..a.len()].clone()
+            i += 1
+            continue
+        }
+        if (a == "-C" || a == "--cwd") && i + 1 < args.len() {
+            remote_cwd = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        if a == "--payload-b64" && i + 1 < args.len() {
+            payload_b64 = args[i + 1].clone()
+            i += 2
+            continue
+        }
+        cmd_parts.push(a.clone())
+        i += 1
+    }
+
+    if sock_path.is_empty() {
+        std.sys.Stdio.eprintln("agy-jump-exec: missing --sock or AGY_JUMP_EXEC_SOCK")
+        return 125u8
+    }
+
+    let req_json = if !payload_b64.is_empty() {
+        let dec = try {
+            std.enc.base64_decode_vec(std.bytes.of_str(payload_b64).view_of(), std.enc.Base64.Standard)?
+        } catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("agy-jump-exec: invalid base64 payload")
+                return 125u8
+            }
+        }
+        std.text.from_utf8(dec) catch {
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("agy-jump-exec: invalid utf-8 payload")
+                return 125u8
+            }
+        }
+    } else if !cmd_parts.is_empty() {
+        let cmd_str = if cmd_parts.len() == 1 { cmd_parts[0].clone() } else { std.text.join(cmd_parts, " ") }
+        let qcmd = json_quote(cmd_str)
+        let qcwd = json_quote(remote_cwd)
+        "{\"cmd\":$qcmd,\"cwd\":$qcwd}"
+    } else {
+        std.sys.Stdio.eprintln("agy-jump-exec: no command provided")
+        return 125u8
+    }
+
+    let ufd = try {
+        std.sys.Unix.connect(sock_path)?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("agy-jump-exec: failed to connect to bridge ($sock_path)")
+            return 125u8
+        }
+    }
+    let raw_fd = std.os.Fd.borrow(ufd).raw_fd()
+
+    // Watch SIGINT / SIGTERM / SIGHUP BEFORE spawning worker tasks
+    let sig_watcher_opt: Option<std.sys.SignalWatcher> = try {
+        let w = std.sys.Signals.open([.Int, .Term, .Hup])?
+        .Some(w)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+
+    let write_lock = std.sync.Mutex.new(true)
+    let done = std.sync.Atomic.new(false)
+    let exit_code = std.sync.Atomic.new(1u64)
+
+    let send_ok = write_lock.with { _ =>
+        send_str_frame_fd(raw_fd, MSG_EXEC_START, 0, req_json)
+    }
+    if send_ok is .Err(_) {
+        std.sys.Stdio.eprintln("agy-jump-exec: failed to send command")
+        let _ = std.sync.Mutex.into_inner(move write_lock)
+        close_signals_opt(move sig_watcher_opt)
+        std.sys.Net.close_quiet(move ufd)
+        return 125u8
+    }
+
+    scope {
+        // Task 1: Forward stdin -> MSG_EXEC_STDIN
+        let t_in = fork {
+            let buf = std.bytes.Bytes.zeroed(16384)
+            while !done.load(.Acquire) {
+                let r = posix_poll_readable(0, 100)
+                if r == 0 {
+                    continue
+                }
+                if r < 0 {
+                    break
+                }
+                let n = try { std.os.Libc.read(0, mut buf.slice_mut(0, 16384))? } catch {
+                    std.os.Errno { code } => {
+                        if code == std.os.EINTR { continue }
+                        break
+                    }
+                }
+                if n <= 0 {
+                    let _ = write_lock.with { _ =>
+                        send_frame_fd(raw_fd, MSG_EXEC_STDIN_EOF, 0, [])
+                    }
+                    break
+                }
+                let _ = write_lock.with { _ =>
+                    send_frame_fd(raw_fd, MSG_EXEC_STDIN, 0, buf.view_range(0, n.to_u64()))
+                }
+            }
+        }
+
+        // Task 2: Read EXEC_STDOUT / EXEC_STDERR / EXEC_EXIT from exec.sock
+        let t_rx = fork {
+            while true {
+                let fopt = recv_frame_fd(raw_fd)
+                let .Some(frame) = fopt else { break }
+                if frame.msg_type == MSG_EXEC_STDOUT {
+                    if !frame.payload.is_empty() {
+                        let _ = posix_write_all_fd(1, frame.payload.view_of())
+                    }
+                } else if frame.msg_type == MSG_EXEC_STDERR {
+                    if !frame.payload.is_empty() {
+                        let _ = posix_write_all_fd(2, frame.payload.view_of())
+                    }
+                } else if frame.msg_type == MSG_EXEC_EXIT {
+                    let c = std.json.Cursor.new(frame.payload.view_of())
+                    let rc = c.i64_or("code", 1) catch { std.json.Bad { .. } => 1 }
+                    let u8rc = if rc < 0 { 1u64 } else { (rc & 255).to_u64() }
+                    exit_code.store(u8rc, .Release)
+                    break
+                }
+            }
+            done.store(true, .Release)
+        }
+
+        // Main thread: watch Signals and forward SIGINT/SIGTERM/SIGHUP to jump
+        if sig_watcher_opt is .Some(w) {
+            while !done.load(.Acquire) {
+                let sopt = std.sys.Signals.wait(w, .Some(100000000u64)) catch { std.sys.IoError { .. } => .None }
+                if sopt is .Some(sig) {
+                    let snum = std.sys.Signal.number(sig)
+                    let _ = write_lock.with { _ =>
+                        send_str_frame_fd(raw_fd, MSG_EXEC_SIGNAL, 0, "{\"sig\":$snum}")
+                    }
+                }
+            }
+        } else {
+            while !done.load(.Acquire) {
+                let _ = Posix.usleep(50000u32)
+            }
+        }
+
+        done.store(true, .Release)
+        std.tasks.Task.join_ok(move t_rx)
+        std.tasks.Task.join_ok(move t_in)
+    }
+
+    close_signals_opt(move sig_watcher_opt)
+    let _ = std.sync.Mutex.into_inner(move write_lock)
+    let final_code = exit_code.load(.Acquire).to_u8()
+    std.sys.Net.close_quiet(move ufd)
+    final_code
+}

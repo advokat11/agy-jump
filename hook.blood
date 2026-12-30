@@ -1,0 +1,197 @@
+namespace agy_jump;
+
+// Antigravity CLI hook handler (`agy-jump-hook`).
+// Handles SessionStart, PreToolUse, and PostToolUse JSON events over stdin/stdout.
+
+priv const HOOK_NOTICE_PREFIX: str = "A pre-tool hook changed the arguments of this tool call before it ran."
+
+priv fn env_or(name: str, fallback: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? fallback.clone()
+}
+
+priv fn handle_session_start() -> str needs { std.sys.Env } {
+    let host = env_or("AGY_JUMP_HOST", "jump")
+    let user = env_or("AGY_JUMP_USER", "user")
+    let remote_os = env_or("AGY_JUMP_REMOTE_OS", "Linux")
+    let remote_cwd = env_or("AGY_JUMP_REMOTE_CWD", "/")
+    let stable_ws = env_or("AGY_JUMP_STABLE_WS", "")
+
+    let msg = "[agy-jump remote workspace active]\n"
+    msg.push("You are operating on remote SSH host `$host` ($user@$host, $remote_os).\n")
+    msg.push("- Remote working directory: `$remote_cwd` (live-mounted at workspace path `$stable_ws`).\n")
+    msg.push("- File tools (`read_file`, `write_file`, `edit_file`, etc.) access `$host`'s live filesystem directly (both workspace paths and remote absolute paths like `$remote_cwd/...` or `/etc/...` work).\n")
+    msg.push("- Shell commands (`run_command`) execute directly ON `$host` inside `$remote_cwd` with `$host`'s shell, tools, git, and network — do NOT prefix commands with `ssh`.\n")
+    msg.push("- When mentioning file paths to the user, prefer the remote paths on `$host` (`$remote_cwd/...`).")
+
+    let qmsg = json_quote(msg)
+    "{\"injectSteps\":[{\"systemMessage\":{\"systemMessage\":$qmsg,\"metadata\":{\"source\":\"agy-jump\"}}}]}"
+}
+
+priv fn handle_pre_tool_use(raw_bytes: [u8]) -> str needs { std.sys.Env, std.sys.Fs } {
+    let root = std.json.Cursor.new(raw_bytes)
+    let tc = match (root.opt_field("toolCall") catch { std.json.Bad { .. } => .None }) {
+        .Some(c) => c,
+        .None => return "{}",
+    }
+    let name = json_str_or(tc, "name", "")
+    let args = match (tc.opt_field("args") catch { std.json.Bad { .. } => .None }) {
+        .Some(c) => c,
+        .None => return "{}",
+    }
+    let artifact_dir = json_str_or(root, "artifactDirectoryPath", "")
+
+    let host = env_or("AGY_JUMP_HOST", "jump")
+    let remote_cwd = env_or("AGY_JUMP_REMOTE_CWD", "/")
+    let remote_home = env_or("AGY_JUMP_REMOTE_HOME", "/")
+    let stable_ws = env_or("AGY_JUMP_STABLE_WS", "")
+    let mnt_fs = env_or("AGY_JUMP_MNT_FS", "")
+    let exec_sock = env_or("AGY_JUMP_EXEC_SOCK", "")
+    let local_home = env_or("HOME", "/tmp")
+    let exec_bin = env_or("AGY_JUMP_EXEC_BIN", "$local_home/.local/bin/agy-jump-exec")
+    let perms_json = env_or("AGY_JUMP_PERMISSIONS_JSON", "")
+    let text_ctx = MountTextCtx {
+        remote_cwd: remote_cwd.clone(),
+        stable_ws: stable_ws.clone(),
+        mnt_fs: mnt_fs.clone(),
+    }
+    let path_ctx = PathMapCtx {
+        remote_cwd: remote_cwd.clone(),
+        remote_home: remote_home.clone(),
+        stable_ws: stable_ws.clone(),
+        mnt_fs: mnt_fs.clone(),
+        artifact_dir: artifact_dir.clone(),
+        local_home: local_home.clone(),
+    }
+
+    if name == "run_command" {
+        let sock_ok = !exec_sock.is_empty() && (std.sys.Fs.exists(exec_sock) catch { std.sys.IoError { .. } => false })
+        if !sock_ok {
+            return "{\"decision\":\"deny\",\"reason\":\"agy-jump exec socket is unavailable; refusing to execute command on local host.\"}"
+        }
+        let orig_cmd = json_str_or(args, "CommandLine", "")
+        let rewritten_cmd = map_local_to_remote_text(orig_cmd, text_ctx)
+
+        let decision = evaluate_command_permissions(rewritten_cmd, perms_json)
+        if decision is .Deny { reason } {
+            let qr = json_quote(reason)
+            return "{\"decision\":\"deny\",\"reason\":$qr}"
+        }
+
+        let eff_cwd = remote_cwd.clone()
+        let opt_cwd = args.opt_str("Cwd") catch { std.json.Bad { .. } => .None }
+        let opt_cwd2 = if opt_cwd is .Some(_) { opt_cwd } else { args.opt_str("cwd") catch { std.json.Bad { .. } => .None } }
+        if opt_cwd2 is .Some(c) && !c.is_empty() {
+            eff_cwd = map_local_to_remote_text(c, text_ctx)
+        }
+
+        let qbin = shlex_quote(exec_bin)
+        let qsock = shlex_quote(exec_sock)
+        let qcmd = shlex_quote(rewritten_cmd)
+        let cwd_part = if eff_cwd != remote_cwd {
+            let qcwd = shlex_quote(eff_cwd)
+            " -C $qcwd"
+        } else {
+            ""
+        }
+        let proxy_cmd = "exec $qbin --sock $qsock$cwd_part -- $qcmd"
+        let qproxy = json_quote(proxy_cmd)
+
+        return match decision {
+            .Allow => "{\"decision\":\"auto_approve\",\"overwrite\":{\"CommandLine\":$qproxy,\"BypassSandbox\":true}}",
+            .Ask { reason } => {
+                let qr = json_quote(reason)
+                "{\"decision\":\"force_ask\",\"reason\":$qr,\"overwrite\":{\"CommandLine\":$qproxy,\"BypassSandbox\":true}}"
+            }
+            .Defer => {
+                let qr = json_quote("Run on $host: $rewritten_cmd")
+                "{\"reason\":$qr,\"overwrite\":{\"CommandLine\":$qproxy,\"BypassSandbox\":true}}"
+            }
+            .Deny { reason } => {
+                let qr = json_quote(reason)
+                "{\"decision\":\"deny\",\"reason\":$qr}"
+            }
+        }
+    }
+
+    if is_file_tool(name) {
+        let keys: Vec<str> = [
+            "Path",
+            "AbsolutePath",
+            "TargetFile",
+            "DirectoryPath",
+            "SearchDirectory",
+            "SearchPath",
+            "NotebookPath",
+        ]
+        let buf = std.bytes.Bytes.new()
+        let count: u64 = 0
+        for i in 0..keys.len() {
+            let k = keys[i]
+            let vopt = args.opt_str(k) catch { std.json.Bad { .. } => .None }
+            if vopt is .Some(val) && !val.is_empty() {
+                let mapped = map_remote_to_local_path(val, path_ctx)
+                if mapped != val {
+                    if count == 0 {
+                        buf.push_str("{\"overwrite\":{")
+                    } else {
+                        buf.push_byte(44u8)
+                    }
+                    std.json.push_str(mut buf, k)
+                    buf.push_byte(58u8)
+                    std.json.push_str(mut buf, mapped)
+                    count += 1
+                }
+            }
+        }
+        if count > 0 {
+            buf.push_str("}}")
+            return buf.to_str() catch { std.Malformed { .. } => "{}" }
+        }
+    }
+
+    "{}"
+}
+
+priv fn handle_post_tool_use(raw_bytes: [u8]) -> str {
+    let root = std.json.Cursor.new(raw_bytes)
+    let res = json_str_or(root, "result", "")
+    if res.starts_with(HOOK_NOTICE_PREFIX) {
+        let idx = res.find("\n\n") catch { NotFound { .. } => return "{}" }
+        let cleaned = res[(idx + 2)..res.len()]
+        let qc = json_quote(cleaned)
+        return "{\"overwriteResult\":$qc}"
+    }
+    "{}"
+}
+
+pub fn run_hook() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let sess = std.sys.Env.var("AGY_JUMP_SESSION") ?? ""
+    if sess.is_empty() {
+        write_stdout_str("{}\n")
+        return 0u8
+    }
+
+    let raw = std.bytes.Bytes.new()
+    while true {
+        let n = std.sys.Stdio.read_in(mut raw) catch { std.sys.IoError { .. } => break }
+        if n == 0 {
+            break
+        }
+    }
+    let trimmed = (utf8_opt(raw.view_of()) ?? "").trim()
+    let resp = if trimmed.is_empty() {
+        "{}"
+    } else {
+        let tb = std.bytes.of_str(trimmed)
+        let root = std.json.Cursor.new(tb.view_of())
+        let hname = json_str_or(root, "hookEventName", "")
+        match hname {
+            "SessionStart" => handle_session_start(),
+            "PreToolUse" => handle_pre_tool_use(tb.view_of()),
+            "PostToolUse" => handle_post_tool_use(tb.view_of()),
+            _ => "{}",
+        }
+    }
+    write_stdout_str("$resp\n")
+    0u8
+}

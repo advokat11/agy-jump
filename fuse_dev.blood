@@ -1,0 +1,1314 @@
+namespace agy_jump;
+
+// 100% Pure Blood Linux `/dev/fuse` kernel protocol server (ABI 7.31).
+//
+// Mounts two views of the remote jump host under one mountpoint:
+//   /ws/...  -> remote current working directory (+ virtual `.agents/hooks.json` overlay)
+//   /fs/...  -> remote root filesystem (/)
+//
+// Communicates directly in-process with the session's multiplexed SSH bridge
+// (zero C code, zero libfuse3 dependency, zero extra subprocess, zero fs.sock).
+
+priv const FUSE_ROOT_ID: u64 = 1
+priv const FUSE_WS_ID: u64 = 2
+priv const FUSE_FS_ID: u64 = 3
+priv const FUSE_AGENTS_ID: u64 = 4
+priv const FUSE_HOOKS_ID: u64 = 5
+
+priv const FUSE_OP_LOOKUP: u32 = 1
+priv const FUSE_OP_FORGET: u32 = 2
+priv const FUSE_OP_GETATTR: u32 = 3
+priv const FUSE_OP_SETATTR: u32 = 4
+priv const FUSE_OP_READLINK: u32 = 5
+priv const FUSE_OP_SYMLINK: u32 = 6
+priv const FUSE_OP_MKDIR: u32 = 9
+priv const FUSE_OP_UNLINK: u32 = 10
+priv const FUSE_OP_RMDIR: u32 = 11
+priv const FUSE_OP_RENAME: u32 = 12
+priv const FUSE_OP_OPEN: u32 = 14
+priv const FUSE_OP_READ: u32 = 15
+priv const FUSE_OP_WRITE: u32 = 16
+priv const FUSE_OP_STATFS: u32 = 17
+priv const FUSE_OP_RELEASE: u32 = 18
+priv const FUSE_OP_FSYNC: u32 = 20
+priv const FUSE_OP_SETXATTR: u32 = 21
+priv const FUSE_OP_GETXATTR: u32 = 22
+priv const FUSE_OP_LISTXATTR: u32 = 23
+priv const FUSE_OP_REMOVEXATTR: u32 = 24
+priv const FUSE_OP_FLUSH: u32 = 25
+priv const FUSE_OP_INIT: u32 = 26
+priv const FUSE_OP_OPENDIR: u32 = 27
+priv const FUSE_OP_READDIR: u32 = 28
+priv const FUSE_OP_RELEASEDIR: u32 = 29
+priv const FUSE_OP_FSYNCDIR: u32 = 30
+priv const FUSE_OP_ACCESS: u32 = 34
+priv const FUSE_OP_CREATE: u32 = 35
+priv const FUSE_OP_DESTROY: u32 = 38
+priv const FUSE_OP_BATCH_FORGET: u32 = 42
+priv const FUSE_OP_RENAME2: u32 = 45
+
+priv const FATTR_MODE: u32 = 1
+priv const FATTR_SIZE: u32 = 8
+priv const FATTR_ATIME: u32 = 16
+priv const FATTR_MTIME: u32 = 32
+priv const FATTR_ATIME_NOW: u32 = 128
+priv const FATTR_MTIME_NOW: u32 = 256
+
+priv const HOOK_MATCHER: str = "run_command|read_file|write_file|edit_file|view_file|write_to_file|replace_file_content|multi_replace_file_content|list_dir|find_by_name|grep_search|sed_file|notebook_edit"
+
+@derive(Copy)
+pub struct CachedStat {
+    pub ts_ns: u64,
+    pub st: StatInfo,
+}
+
+pub struct FuseTable {
+    pub next_ino: u64,
+    pub ino_to_path: Map<u64, str>,
+    pub path_to_ino: Map<str, u64>,
+    pub stat_cache: Map<str, CachedStat>,
+    pub hooks_cache_ns: u64,
+    pub hooks_cache_bytes: std.bytes.Bytes,
+}
+
+pub fn fuse_table_new() -> FuseTable {
+    let i2p: Map<u64, str> = Map.new()
+    let p2i: Map<str, u64> = Map.new()
+    i2p.insert(FUSE_ROOT_ID, "/")
+    p2i.insert("/", FUSE_ROOT_ID)
+    i2p.insert(FUSE_WS_ID, "/ws")
+    p2i.insert("/ws", FUSE_WS_ID)
+    i2p.insert(FUSE_FS_ID, "/fs")
+    p2i.insert("/fs", FUSE_FS_ID)
+    i2p.insert(FUSE_AGENTS_ID, "/ws/.agents")
+    p2i.insert("/ws/.agents", FUSE_AGENTS_ID)
+    i2p.insert(FUSE_HOOKS_ID, "/ws/.agents/hooks.json")
+    p2i.insert("/ws/.agents/hooks.json", FUSE_HOOKS_ID)
+    FuseTable {
+        next_ino: 10,
+        ino_to_path: i2p,
+        path_to_ino: p2i,
+        stat_cache: Map.new(),
+        hooks_cache_ns: 0,
+        hooks_cache_bytes: std.bytes.Bytes.new(),
+    }
+}
+
+pub fn fuse_table_invalidate(mut t: FuseTable) {
+    t.stat_cache.clear()
+    t.hooks_cache_ns = 0
+}
+
+priv fn fuse_table_intern(mut t: FuseTable, path: str) -> u64 {
+    if t.path_to_ino.lookup(path) is .Some(ino) {
+        return ino
+    }
+    let ino = t.next_ino
+    t.next_ino += 1
+    t.path_to_ino.insert(path.clone(), ino)
+    t.ino_to_path.insert(ino, path.clone())
+    ino
+}
+
+priv fn fuse_table_rename_path(mut t: FuseTable, old_p: str, new_p: str) {
+    // Update exact entry and any children under old_p/
+    let old_prefix = "$old_p/"
+    let keys = t.path_to_ino.keys_view().to_vec()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == old_p {
+            if t.path_to_ino.remove(k) is .Some(ino) {
+                t.path_to_ino.insert(new_p.clone(), ino)
+                t.ino_to_path.insert(ino, new_p.clone())
+            }
+        } else if k.starts_with(old_prefix) {
+            let tail = k[old_p.len()..k.len()].clone()
+            let updated = "$new_p$tail"
+            if t.path_to_ino.remove(k) is .Some(ino) {
+                t.path_to_ino.insert(updated.clone(), ino)
+                t.ino_to_path.insert(ino, updated)
+            }
+        }
+    }
+}
+
+pub struct FsRpcTable {
+    pub next_id: u32,
+    pub replies: Map<u32, BlobParts>,
+}
+
+pub struct FuseSessionCtx {
+    pub conn_fd: i32,
+    pub remote_cwd: str,
+    pub stable_ws: str,
+    pub mnt_fs: str,
+    pub hook_bin: str,
+    pub local_uid: u32,
+    pub local_gid: u32,
+}
+
+// Mounts a fresh `/dev/fuse` descriptor onto `mountpoint` using `fusermount3`.
+pub fn mount_fuse_dev(mountpoint: str, base_env: Vec<str>) -> Result<i32, str> needs { std.sys.Process, Posix } {
+    let sv = RawIntPair { a: -1, b: -1 }
+    let _ = try { Posix.socketpair(AF_UNIX, SOCK_STREAM, 0, mut sv)? } catch {
+        std.os.Errno { code } => return .Err("socketpair failed (errno=$code)")
+    }
+    // Keep sv.a close-on-exec, leave sv.b inheritable for fusermount3
+    let _ = Posix.fcntl_int(sv.a, F_SETFD, FD_CLOEXEC) catch { std.os.Errno { .. } => 0 }
+
+    // Build environment copying base_env + _FUSE_COMMFD=<sv.b>
+    let env_entries: Vec<str> = []
+    for i in 0..base_env.len() {
+        let e = base_env[i]
+        if e.starts_with("_FUSE_COMMFD=") {
+            continue
+        }
+        env_entries.push(e.clone())
+    }
+    env_entries.push("_FUSE_COMMFD=${sv.b}")
+
+    let cmd = std.sys.Command {
+        program: "fusermount3",
+        args: ["-o", "fsname=agy-jump", mountpoint.clone()],
+        cwd: "",
+        env: .Some(move env_entries),
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 10000000000,
+    }
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => {
+            let _ = Posix.close_raw(sv.a)
+            let _ = Posix.close_raw(sv.b)
+            return .Err("failed to spawn fusermount3")
+        }
+    }
+    let _ = Posix.close_raw(sv.b)
+    if out.status != (.Code { code: 0u8 }) {
+        let _ = Posix.close_raw(sv.a)
+        return .Err("fusermount3 failed: ${out.stderr.trim()}")
+    }
+
+    let fuse_fd = match posix_recv_fd_scm_rights(sv.a) {
+        .Ok(fd) => fd,
+        .Err(code) => {
+            let _ = Posix.close_raw(sv.a)
+            return .Err("recvmsg SCM_RIGHTS failed (errno=$code)")
+        }
+    }
+    let _ = Posix.close_raw(sv.a)
+    let _ = Posix.fcntl_int(fuse_fd, F_SETFD, FD_CLOEXEC) catch { std.os.Errno { .. } => 0 }
+    .Ok(fuse_fd)
+}
+
+pub fn unmount_fuse_dir(mountpoint: str) needs { std.sys.Process } {
+    let c1 = std.sys.Command {
+        program: "fusermount3",
+        args: ["-u", mountpoint.clone()],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Null,
+        timeout_ns: 3000000000,
+    }
+    let r1 = std.sys.Process.run_status(c1) catch {
+        std.sys.IoError { .. } => return
+    }
+    if r1.status != (.Code { code: 0u8 }) {
+        let c2 = std.sys.Command {
+            program: "fusermount3",
+            args: ["-uz", mountpoint.clone()],
+            cwd: "",
+            env: .None,
+            stdout: .Null,
+            stderr: .Null,
+            timeout_ns: 3000000000,
+        }
+        let _ = std.sys.Process.run_status(c2) catch { std.sys.IoError { .. } => return }
+    }
+}
+
+pub fn session_fs_rpc(
+    ctx: FuseSessionCtx,
+    write_lock: std.sync.Mutex<bool>,
+    fs_rpc: std.sync.Mutex<FsRpcTable>,
+    fs_wake: std.sync.WaitFlag,
+    closed: std.sync.Atomic<bool>,
+    meta_json: str,
+    data: [u8],
+) -> Result<BlobParts, i32> needs { Posix } {
+    if closed.load(.Acquire) {
+        return .Err(std.os.EIO)
+    }
+    let req_id = fs_rpc.with { mut t =>
+        let id = t.next_id
+        t.next_id += 1
+        id
+    }
+    let blob = pack_blob_msg(meta_json, data)
+    let send_res = write_lock.with { _ =>
+        send_frame_fd(ctx.conn_fd, MSG_FS_REQ, req_id, blob.view_of())
+    }
+    if send_res is .Err(_) {
+        return .Err(std.os.EIO)
+    }
+
+    let deadline = std.perf.now_ns() + 30000000000u64
+    while true {
+        let found = fs_rpc.with { mut t =>
+            t.replies.remove(req_id)
+        }
+        if found is .Some(resp) {
+            return .Ok(move resp)
+        }
+        if closed.load(.Acquire) {
+            return .Err(std.os.EIO)
+        }
+        if std.perf.now_ns() >= deadline {
+            return .Err(std.os.ETIMEDOUT)
+        }
+        let _ = fs_wake.wait_timeout(50000000u64)
+    }
+    .Err(std.os.EIO)
+}
+
+priv fn join_fuse_path(parent: str, name: str) -> str {
+    if parent == "/" {
+        "/$name"
+    } else {
+        "$parent/$name"
+    }
+}
+
+priv fn fuse_path_to_remote(fpath: str, remote_cwd: str) -> (u8, str) {
+    // Returns (kind, remote_path):
+    // 0 = invalid, 1 = root (/), 2 = ws_agents_dir, 3 = ws_hooks, 4 = remote
+    if fpath == "/" {
+        return (1u8, "")
+    }
+    if fpath == "/ws/.agents" {
+        let rc = trim_trailing_slash(remote_cwd)
+        let rp = if rc == "/" { "/.agents" } else { "$rc/.agents" }
+        return (2u8, rp)
+    }
+    if fpath == "/ws/.agents/hooks.json" {
+        let rc = trim_trailing_slash(remote_cwd)
+        let rp = if rc == "/" { "/.agents/hooks.json" } else { "$rc/.agents/hooks.json" }
+        return (3u8, rp)
+    }
+    if fpath == "/ws" {
+        return (4u8, remote_cwd.clone())
+    }
+    if fpath.starts_with("/ws/") {
+        let rel = fpath[4..fpath.len()].clone()
+        let rc = trim_trailing_slash(remote_cwd)
+        let rp = if rc == "/" { "/$rel" } else { "$rc/$rel" }
+        return (4u8, rp)
+    }
+    if fpath == "/fs" {
+        return (4u8, "/")
+    }
+    if fpath.starts_with("/fs/") {
+        let rel = fpath[4..fpath.len()].clone()
+        return (4u8, "/$rel")
+    }
+    (0u8, "")
+}
+
+priv fn build_merged_hooks(
+    ctx: FuseSessionCtx,
+    write_lock: std.sync.Mutex<bool>,
+    fs_rpc: std.sync.Mutex<FsRpcTable>,
+    fs_wake: std.sync.WaitFlag,
+    closed: std.sync.Atomic<bool>,
+    ftbl: std.sync.Mutex<FuseTable>,
+) -> std.bytes.Bytes needs { Posix } {
+    let now = std.perf.now_ns()
+    let cached = ftbl.with { t =>
+        if t.hooks_cache_ns > 0 && now >= t.hooks_cache_ns && (now - t.hooks_cache_ns) < 2000000000u64 && !t.hooks_cache_bytes.is_empty() {
+            let cp = std.bytes.Bytes.with_capacity(t.hooks_cache_bytes.len())
+            cp.push_bytes(t.hooks_cache_bytes.view_of())
+            Option.Some(cp)
+        } else {
+            Option.None
+        }
+    }
+    if cached is .Some(b) {
+        return b
+    }
+
+    // Try reading existing .agents/hooks.json from jump
+    let rc = trim_trailing_slash(ctx.remote_cwd)
+    let rpath = if rc == "/" { "/.agents/hooks.json" } else { "$rc/.agents/hooks.json" }
+    let qpath = json_quote(rpath)
+    let existing_raw = match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"read\",\"path\":$qpath,\"offset\":0,\"size\":524288}", []) {
+        .Ok(resp) => {
+            let cur = std.json.Cursor.new(std.bytes.of_str(resp.meta_json).view_of())
+            let err = cur.i64_or("errno", 1) catch { std.json.Bad { .. } => 1 }
+            if err == 0 { resp.data } else { std.bytes.Bytes.new() }
+        }
+        .Err(_) => std.bytes.Bytes.new(),
+    }
+
+    let hook_cmd = shlex_quote(ctx.hook_bin)
+    let qcmd = json_quote(hook_cmd)
+    let qmatch = json_quote(HOOK_MATCHER)
+    let bridge_entry = "\"agy-jump-bridge\":{\"SessionStart\":[{\"type\":\"command\",\"command\":$qcmd,\"timeout\":10}],\"PreToolUse\":[{\"matcher\":$qmatch,\"hooks\":[{\"type\":\"command\",\"command\":$qcmd,\"timeout\":15}]}],\"PostToolUse\":[{\"matcher\":$qmatch,\"hooks\":[{\"type\":\"command\",\"command\":$qcmd,\"timeout\":10}]}]}"
+
+    // Merge with existing JSON object if valid
+    let out = std.bytes.Bytes.with_capacity(512 + existing_raw.len())
+    out.push_byte(123u8) // '{'
+    let has_prev = false
+    if !existing_raw.is_empty() {
+        let cur = std.json.Cursor.new(existing_raw.view_of())
+        let is_obj = match (cur.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) {
+            .Object => true,
+            _ => false,
+        }
+        if is_obj {
+            while true {
+                let fopt = cur.next_field() catch { std.json.Bad { .. } => .None }
+                let .Some(f) = fopt else { break }
+                let fkey = std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => continue }
+                if fkey == "agy-jump-bridge" {
+                    continue
+                }
+                let raw_val = f.value.raw() catch { std.json.Bad { .. } => continue }
+                if has_prev {
+                    out.push_byte(44u8)
+                }
+                std.json.push_str(mut out, fkey)
+                out.push_byte(58u8)
+                out.push_bytes(raw_val)
+                has_prev = true
+            }
+        }
+    }
+    if has_prev {
+        out.push_byte(44u8)
+    }
+    out.push_str(bridge_entry)
+    out.push_str("}\n")
+
+    ftbl.with { mut t =>
+        t.hooks_cache_ns = now
+        t.hooks_cache_bytes.clear()
+        t.hooks_cache_bytes.push_bytes(out.view_of())
+    }
+    out
+}
+
+priv fn parse_stat_resp(meta_json: str) -> Result<StatInfo, i32> {
+    let cur = std.json.Cursor.new(std.bytes.of_str(meta_json).view_of())
+    let err = (cur.i64_or("errno", 0) catch { std.json.Bad { .. } => std.os.EIO.to_i64() }).to_i32()
+    if err != 0 {
+        return .Err(err)
+    }
+    .Ok(StatInfo {
+        mode: (cur.u64_or("mode", 0) catch { std.json.Bad { .. } => 0 }).to_u32(),
+        size: cur.u64_or("size", 0) catch { std.json.Bad { .. } => 0 },
+        atime_ns: cur.i64_or("atime_ns", 0) catch { std.json.Bad { .. } => 0 },
+        mtime_ns: cur.i64_or("mtime_ns", 0) catch { std.json.Bad { .. } => 0 },
+        ctime_ns: cur.i64_or("ctime_ns", 0) catch { std.json.Bad { .. } => 0 },
+        nlink: (cur.u64_or("nlink", 1) catch { std.json.Bad { .. } => 1 }).to_u32(),
+        ino: cur.u64_or("ino", 0) catch { std.json.Bad { .. } => 0 },
+    })
+}
+
+priv fn parse_errno_resp(meta_json: str) -> i32 {
+    let cur = std.json.Cursor.new(std.bytes.of_str(meta_json).view_of())
+    (cur.i64_or("errno", 0) catch { std.json.Bad { .. } => std.os.EIO.to_i64() }).to_i32()
+}
+
+priv fn fetch_getattr(
+    fpath: str,
+    ctx: FuseSessionCtx,
+    write_lock: std.sync.Mutex<bool>,
+    fs_rpc: std.sync.Mutex<FsRpcTable>,
+    fs_wake: std.sync.WaitFlag,
+    closed: std.sync.Atomic<bool>,
+    ftbl: std.sync.Mutex<FuseTable>,
+) -> Result<StatInfo, i32> needs { Posix } {
+    let (kind, rpath) = fuse_path_to_remote(fpath, ctx.remote_cwd)
+    let now_s = (std.perf.now_ns() / 1000000000u64).to_i64() * 1000000000
+    if kind == 1u8 {
+        return .Ok(StatInfo { mode: S_IFDIR | 493u32, size: 0, atime_ns: now_s, mtime_ns: now_s, ctime_ns: now_s, nlink: 4, ino: FUSE_ROOT_ID })
+    }
+    if kind == 3u8 {
+        let hb = build_merged_hooks(ctx, write_lock, fs_rpc, fs_wake, closed, ftbl)
+        return .Ok(StatInfo { mode: S_IFREG | 292u32, size: hb.len(), atime_ns: now_s, mtime_ns: now_s, ctime_ns: now_s, nlink: 1, ino: FUSE_HOOKS_ID })
+    }
+    if kind == 2u8 {
+        let qp = json_quote(rpath)
+        let resp = match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"getattr\",\"path\":$qp}", []) {
+            .Ok(r) => r,
+            .Err(e) => return .Err(e),
+        }
+        match parse_stat_resp(resp.meta_json) {
+            .Ok(st) => return .Ok(st),
+            .Err(e) => {
+                if e == std.os.ENOENT {
+                    return .Ok(StatInfo { mode: S_IFDIR | 493u32, size: 0, atime_ns: now_s, mtime_ns: now_s, ctime_ns: now_s, nlink: 2, ino: FUSE_AGENTS_ID })
+                }
+                return .Err(e)
+            }
+        }
+    }
+    if kind != 4u8 {
+        return .Err(std.os.ENOENT)
+    }
+
+    let now_ns = std.perf.now_ns()
+    let cached = ftbl.with { t =>
+        if t.stat_cache.lookup(rpath) is .Some(cs) {
+            if now_ns >= cs.ts_ns && (now_ns - cs.ts_ns) < 500000000u64 {
+                Option.Some(cs.st)
+            } else {
+                Option.None
+            }
+        } else {
+            Option.None
+        }
+    }
+    if cached is .Some(st) {
+        return .Ok(st)
+    }
+
+    let qp = json_quote(rpath)
+    let resp = match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"getattr\",\"path\":$qp}", []) {
+        .Ok(r) => r,
+        .Err(e) => return .Err(e),
+    }
+    let st = match parse_stat_resp(resp.meta_json) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(e),
+    }
+    ftbl.with { mut t =>
+        t.stat_cache.insert(rpath.clone(), CachedStat { ts_ns: now_ns, st: st })
+    }
+    .Ok(st)
+}
+
+priv fn ensure_remote_agents_dir(
+    fpath: str,
+    ctx: FuseSessionCtx,
+    write_lock: std.sync.Mutex<bool>,
+    fs_rpc: std.sync.Mutex<FsRpcTable>,
+    fs_wake: std.sync.WaitFlag,
+    closed: std.sync.Atomic<bool>,
+) needs { Posix } {
+    if fpath.starts_with("/ws/.agents/") && fpath != "/ws/.agents/hooks.json" {
+        let rc = trim_trailing_slash(ctx.remote_cwd)
+        let rdir = if rc == "/" { "/.agents" } else { "$rc/.agents" }
+        let qp = json_quote(rdir)
+        let _ = session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"mkdir\",\"path\":$qp,\"mode\":493}", [])
+    }
+}
+
+priv fn push_fuse_attr(mut out: std.bytes.Bytes, ino: u64, st: StatInfo, uid: u32, gid: u32) {
+    let a_sec = if st.atime_ns > 0 { (st.atime_ns / 1000000000).to_u64() } else { 0u64 }
+    let a_ns = if st.atime_ns > 0 { (st.atime_ns % 1000000000).to_u32() } else { 0u32 }
+    let m_sec = if st.mtime_ns > 0 { (st.mtime_ns / 1000000000).to_u64() } else { 0u64 }
+    let m_ns = if st.mtime_ns > 0 { (st.mtime_ns % 1000000000).to_u32() } else { 0u32 }
+    let c_sec = if st.ctime_ns > 0 { (st.ctime_ns / 1000000000).to_u64() } else { 0u64 }
+    let c_ns = if st.ctime_ns > 0 { (st.ctime_ns % 1000000000).to_u32() } else { 0u32 }
+    let blocks = (st.size + 511) / 512
+    let nlink = if st.nlink == 0 { 1u32 } else { st.nlink }
+
+    out.push_u64_le(ino)
+    out.push_u64_le(st.size)
+    out.push_u64_le(blocks)
+    out.push_u64_le(a_sec)
+    out.push_u64_le(m_sec)
+    out.push_u64_le(c_sec)
+    out.push_u32_le(a_ns)
+    out.push_u32_le(m_ns)
+    out.push_u32_le(c_ns)
+    out.push_u32_le(st.mode)
+    out.push_u32_le(nlink)
+    out.push_u32_le(uid)
+    out.push_u32_le(gid)
+    out.push_u32_le(0u32)    // rdev
+    out.push_u32_le(4096u32) // blksize
+    out.push_u32_le(0u32)    // flags
+}
+
+priv fn push_fuse_entry_out(mut out: std.bytes.Bytes, nodeid: u64, st: StatInfo, uid: u32, gid: u32) {
+    out.push_u64_le(nodeid)
+    out.push_u64_le(1u64) // generation
+    out.push_u64_le(0u64) // entry_valid = 0s (always fresh)
+    out.push_u64_le(0u64) // attr_valid = 0s
+    out.push_u32_le(0u32) // entry_valid_nsec
+    out.push_u32_le(0u32) // attr_valid_nsec
+    push_fuse_attr(mut out, nodeid, st, uid, gid)
+}
+
+priv fn push_fuse_attr_out(mut out: std.bytes.Bytes, ino: u64, st: StatInfo, uid: u32, gid: u32) {
+    out.push_u64_le(0u64) // attr_valid = 0s
+    out.push_u32_le(0u32) // attr_valid_nsec
+    out.push_u32_le(0u32) // dummy
+    push_fuse_attr(mut out, ino, st, uid, gid)
+}
+
+priv fn push_fuse_open_out(mut out: std.bytes.Bytes) {
+    out.push_u64_le(0u64) // fh
+    out.push_u32_le(0u32) // open_flags
+    out.push_u32_le(0u32) // backing_id
+}
+
+pub fn fuse_err_header(unique: u64, err_code: i32) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(16)
+    buf.push_u32_le(16u32)
+    let neg_u32: u32 = if err_code <= 0 {
+        0u32
+    } else {
+        (4294967296u64 - err_code.to_u64()).to_u32()
+    }
+    buf.push_u32_le(neg_u32)
+    buf.push_u64_le(unique)
+    buf
+}
+
+pub fn fuse_reply_err(fuse_fd: i32, unique: u64, err_code: i32) needs { std.os.Libc } {
+    let buf = fuse_err_header(unique, err_code)
+    let _ = posix_write_all_fd(fuse_fd, buf.view_of())
+}
+
+pub fn fuse_reply_ok(fuse_fd: i32, unique: u64, body: [u8]) needs { std.os.Libc } {
+    let total = (16 + body.len()).to_u32()
+    let buf = std.bytes.Bytes.with_capacity(total.to_u64())
+    buf.push_u32_le(total)
+    buf.push_u32_le(0u32)
+    buf.push_u64_le(unique)
+    if body.len() > 0 {
+        buf.push_bytes(body)
+    }
+    let _ = posix_write_all_fd(fuse_fd, buf.view_of())
+}
+
+priv fn extract_cstr(data: [u8], off: u64) -> (str, u64) {
+    let end = off
+    while end < data.len() && data[end] != 0u8 {
+        end += 1
+    }
+    let s = utf8_opt(data[off..end]) ?? ""
+    let next = if end < data.len() { end + 1 } else { end }
+    (s, next)
+}
+
+priv fn rewrite_symlink_target(target: str, ctx: FuseSessionCtx) -> str {
+    if target.starts_with("/") {
+        let norm_rcwd = trim_trailing_slash(ctx.remote_cwd)
+        if norm_rcwd != "/" && target == norm_rcwd {
+            ctx.stable_ws.clone()
+        } else if norm_rcwd != "/" && target.starts_with("$norm_rcwd/") {
+            let suf = target[norm_rcwd.len()..target.len()]
+            "${ctx.stable_ws}$suf"
+        } else {
+            "${ctx.mnt_fs}$target"
+        }
+    } else {
+        target.clone()
+    }
+}
+
+pub fn pack_fuse_dirent(mut out: std.bytes.Bytes, ino: u64, next_off: u64, name: str, mode: u32, max_size: u64) -> bool {
+    let nb = std.bytes.of_str(name)
+    let rec_len = ((24 + nb.len() + 7) / 8u64) * 8u64
+    if out.len() + rec_len > max_size {
+        return false
+    }
+    let dtype = (mode >> 12u32) & 15u32
+    out.push_u64_le(ino)
+    out.push_u64_le(next_off)
+    out.push_u32_le(nb.len().to_u32())
+    out.push_u32_le(dtype)
+    out.push_bytes(nb.view_of())
+    let pad = rec_len - (24 + nb.len())
+    for _ in 0..pad {
+        out.push_byte(0u8)
+    }
+    true
+}
+
+priv fn parse_readdir_entries(meta_json: str) -> Result<Vec<DirItem>, i32> {
+    let mb = std.bytes.of_str(meta_json)
+    let cur = std.json.Cursor.new(mb.view_of())
+    let err = (cur.i64_or("errno", 0) catch { std.json.Bad { .. } => std.os.EIO.to_i64() }).to_i32()
+    if err != 0 {
+        return .Err(err)
+    }
+    let out: Vec<DirItem> = []
+    let arr_opt = cur.opt_field("entries") catch { std.json.Bad { .. } => .None }
+    if arr_opt is .Some(arr_v) {
+        let arr = arr_v
+        while true {
+            let elem_opt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(el) = elem_opt else { break }
+            let name = (el.index(0) catch { std.json.Bad { .. } => continue }).as_str() catch { std.json.Bad { .. } => continue }
+            let mode = ((el.index(1) catch { std.json.Bad { .. } => continue }).as_u64() catch { std.json.Bad { .. } => 0 }).to_u32()
+            let size = (el.index(2) catch { std.json.Bad { .. } => continue }).as_u64() catch { std.json.Bad { .. } => 0 }
+            let mtime = (el.index(3) catch { std.json.Bad { .. } => continue }).as_i64() catch { std.json.Bad { .. } => 0 }
+            let nlink = ((el.index(4) catch { std.json.Bad { .. } => continue }).as_u64() catch { std.json.Bad { .. } => 1 }).to_u32()
+            let ino = (el.index(5) catch { std.json.Bad { .. } => continue }).as_u64() catch { std.json.Bad { .. } => 0 }
+            out.push(DirItem {
+                name: name,
+                mode: mode,
+                size: size,
+                mtime_ns: mtime,
+                nlink: nlink,
+                ino: ino,
+            })
+        }
+    }
+    .Ok(out)
+}
+
+pub fn fuse_worker_loop(
+    fuse_fd: i32,
+    ctx: FuseSessionCtx,
+    write_lock: std.sync.Mutex<bool>,
+    fs_rpc: std.sync.Mutex<FsRpcTable>,
+    fs_wake: std.sync.WaitFlag,
+    closed: std.sync.Atomic<bool>,
+    ftbl: std.sync.Mutex<FuseTable>,
+) needs { std.os.Libc, Posix } {
+    let req_cap: u64 = 262144 // 256 KiB (handles 128 KiB writes + headers)
+    let buf = std.bytes.Bytes.zeroed(req_cap)
+    let text_ctx = MountTextCtx {
+        remote_cwd: ctx.remote_cwd.clone(),
+        stable_ws: ctx.stable_ws.clone(),
+        mnt_fs: ctx.mnt_fs.clone(),
+    }
+
+    while !closed.load(.Acquire) {
+        let pr = posix_poll_readable(fuse_fd, 150)
+        if pr == 0 {
+            continue
+        }
+        if pr < 0 {
+            break
+        }
+        let n_i64 = try {
+            std.os.Libc.read(fuse_fd, mut buf.slice_mut(0, req_cap))?
+        } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR || code == std.os.ENOENT || code == std.os.EAGAIN {
+                    continue
+                }
+                // ENODEV means unmounted
+                break
+            }
+        }
+        if n_i64 < 40 {
+            if n_i64 <= 0 {
+                break
+            }
+            continue
+        }
+        let n = n_i64.to_u64()
+        let v = buf.view_range(0, n)
+        let opcode = le_u32(v, 4)
+        let unique = le_u64(v, 8)
+        let nodeid = le_u64(v, 16)
+        let body = v[40..n]
+
+        if opcode == FUSE_OP_FORGET || opcode == FUSE_OP_BATCH_FORGET {
+            continue
+        }
+
+        if opcode == FUSE_OP_INIT {
+            let in_minor = if body.len() >= 8 { le_u32(body, 4) } else { 31u32 }
+            let in_flags = if body.len() >= 16 { le_u32(body, 12) } else { 0u32 }
+            let out_minor = if in_minor < 31u32 { in_minor } else { 31u32 }
+            let out_flags = in_flags & 4096u32 // FUSE_AUTO_INVAL_DATA
+            let rep = std.bytes.Bytes.zeroed(64)
+            rep.put_u32_le(0, 7u32)        // major
+            rep.put_u32_le(4, out_minor)   // minor
+            rep.put_u32_le(8, 131072u32)   // max_readahead
+            rep.put_u32_le(12, out_flags)  // flags
+            rep.put_u16_le(16, 16u16)      // max_background
+            rep.put_u16_le(18, 12u16)      // congestion_threshold
+            rep.put_u32_le(20, 131072u32)  // max_write
+            rep.put_u32_le(24, 1u32)       // time_gran
+            rep.put_u16_le(28, 32u16)      // max_pages
+            fuse_reply_ok(fuse_fd, unique, rep.view_of())
+            continue
+        }
+
+        if opcode == FUSE_OP_DESTROY {
+            fuse_reply_ok(fuse_fd, unique, [])
+            break
+        }
+
+        if opcode == FUSE_OP_GETXATTR || opcode == FUSE_OP_LISTXATTR || opcode == FUSE_OP_SETXATTR || opcode == FUSE_OP_REMOVEXATTR {
+            fuse_reply_err(fuse_fd, unique, 61i32) // ENODATA on Linux
+            continue
+        }
+
+        if opcode == FUSE_OP_FLUSH || opcode == FUSE_OP_RELEASE || opcode == FUSE_OP_RELEASEDIR || opcode == FUSE_OP_FSYNC || opcode == FUSE_OP_FSYNCDIR || opcode == FUSE_OP_ACCESS {
+            fuse_reply_ok(fuse_fd, unique, [])
+            continue
+        }
+
+        if opcode == FUSE_OP_OPENDIR {
+            let rep = std.bytes.Bytes.with_capacity(16)
+            push_fuse_open_out(mut rep)
+            fuse_reply_ok(fuse_fd, unique, rep.view_of())
+            continue
+        }
+
+        let path_opt = ftbl.with { t => t.ino_to_path.lookup(nodeid) }
+        let .Some(fpath) = path_opt else {
+            fuse_reply_err(fuse_fd, unique, std.os.ENOENT)
+            continue
+        }
+
+        if opcode == FUSE_OP_LOOKUP {
+            let (name, _) = extract_cstr(body, 0)
+            let child = join_fuse_path(fpath, name)
+            match fetch_getattr(child, ctx, write_lock, fs_rpc, fs_wake, closed, ftbl) {
+                .Ok(st) => {
+                    let cino = ftbl.with { mut t => fuse_table_intern(mut t, child) }
+                    let rep = std.bytes.Bytes.with_capacity(128)
+                    push_fuse_entry_out(mut rep, cino, st, ctx.local_uid, ctx.local_gid)
+                    fuse_reply_ok(fuse_fd, unique, rep.view_of())
+                }
+                .Err(e) => fuse_reply_err(fuse_fd, unique, e),
+            }
+            continue
+        }
+
+        if opcode == FUSE_OP_GETATTR {
+            match fetch_getattr(fpath, ctx, write_lock, fs_rpc, fs_wake, closed, ftbl) {
+                .Ok(st) => {
+                    let rep = std.bytes.Bytes.with_capacity(104)
+                    push_fuse_attr_out(mut rep, nodeid, st, ctx.local_uid, ctx.local_gid)
+                    fuse_reply_ok(fuse_fd, unique, rep.view_of())
+                }
+                .Err(e) => fuse_reply_err(fuse_fd, unique, e),
+            }
+            continue
+        }
+
+        if opcode == FUSE_OP_OPEN {
+            match fetch_getattr(fpath, ctx, write_lock, fs_rpc, fs_wake, closed, ftbl) {
+                .Ok(st) => {
+                    if (st.mode & S_IFMT) == S_IFDIR {
+                        fuse_reply_err(fuse_fd, unique, std.os.EISDIR)
+                    } else {
+                        let rep = std.bytes.Bytes.with_capacity(16)
+                        push_fuse_open_out(mut rep)
+                        fuse_reply_ok(fuse_fd, unique, rep.view_of())
+                    }
+                }
+                .Err(e) => fuse_reply_err(fuse_fd, unique, e),
+            }
+            continue
+        }
+
+        if opcode == FUSE_OP_READDIR {
+            if body.len() < 20 {
+                fuse_reply_err(fuse_fd, unique, std.os.EINVAL)
+                continue
+            }
+            let offset = le_u64(body, 8)
+            let max_sz = le_u32(body, 16).to_u64()
+            let (kind, rpath) = fuse_path_to_remote(fpath, ctx.remote_cwd)
+
+            let items: Vec<(str, u64, u32)> = []
+            items.push((".", nodeid, S_IFDIR))
+            items.push(("..", FUSE_ROOT_ID, S_IFDIR))
+
+            if kind == 1u8 {
+                items.push(("ws", FUSE_WS_ID, S_IFDIR))
+                items.push(("fs", FUSE_FS_ID, S_IFDIR))
+            } else if kind == 2u8 {
+                let qp = json_quote(rpath)
+                let seen_hooks = false
+                if session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"readdir\",\"path\":$qp}", []) is .Ok(resp) {
+                    if parse_readdir_entries(resp.meta_json) is .Ok(entries) {
+                        for i in 0..entries.len() {
+                            let e = entries[i]
+                            if e.name == "hooks.json" {
+                                seen_hooks = true
+                                continue
+                            }
+                            let cp = join_fuse_path(fpath, e.name)
+                            let cino = ftbl.with { mut t => fuse_table_intern(mut t, cp) }
+                            items.push((e.name.clone(), cino, e.mode))
+                        }
+                    }
+                }
+                let _ = seen_hooks
+                items.push(("hooks.json", FUSE_HOOKS_ID, S_IFREG))
+            } else if kind == 4u8 {
+                let qp = json_quote(rpath)
+                let resp = match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"readdir\",\"path\":$qp}", []) {
+                    .Ok(r) => r,
+                    .Err(e) => {
+                        fuse_reply_err(fuse_fd, unique, e)
+                        continue
+                    }
+                }
+                let entries = match parse_readdir_entries(resp.meta_json) {
+                    .Ok(es) => es,
+                    .Err(e) => {
+                        fuse_reply_err(fuse_fd, unique, e)
+                        continue
+                    }
+                }
+                let now_ns = std.perf.now_ns()
+                for i in 0..entries.len() {
+                    let e = entries[i]
+                    let cp = join_fuse_path(fpath, e.name)
+                    let cino = ftbl.with { mut t =>
+                        let id = fuse_table_intern(mut t, cp)
+                        if e.mode != 0 {
+                            let child_r = if rpath == "/" { "/${e.name}" } else { "$rpath/${e.name}" }
+                            t.stat_cache.insert(
+                                child_r,
+                                CachedStat {
+                                    ts_ns: now_ns,
+                                    st: StatInfo {
+                                        mode: e.mode,
+                                        size: e.size,
+                                        atime_ns: e.mtime_ns,
+                                        mtime_ns: e.mtime_ns,
+                                        ctime_ns: e.mtime_ns,
+                                        nlink: e.nlink,
+                                        ino: e.ino,
+                                    },
+                                },
+                            )
+                        }
+                        id
+                    }
+                    items.push((e.name.clone(), cino, e.mode))
+                }
+            } else {
+                fuse_reply_err(fuse_fd, unique, std.os.ENOENT)
+                continue
+            }
+
+            let rep = std.bytes.Bytes.with_capacity(if max_sz < 65536 { max_sz } else { 65536 })
+            let idx = offset
+            while idx < items.len() {
+                let it = items[idx]
+                if !pack_fuse_dirent(mut rep, it.1, idx + 1, it.0, it.2, max_sz) {
+                    break
+                }
+                idx += 1
+            }
+            fuse_reply_ok(fuse_fd, unique, rep.view_of())
+            continue
+        }
+
+        if opcode == FUSE_OP_READ {
+            if body.len() < 20 {
+                fuse_reply_err(fuse_fd, unique, std.os.EINVAL)
+                continue
+            }
+            let offset = le_u64(body, 8)
+            let size = le_u32(body, 16).to_u64()
+            let (kind, rpath) = fuse_path_to_remote(fpath, ctx.remote_cwd)
+            if kind == 3u8 {
+                let hb = build_merged_hooks(ctx, write_lock, fs_rpc, fs_wake, closed, ftbl)
+                if offset >= hb.len() {
+                    fuse_reply_ok(fuse_fd, unique, [])
+                } else {
+                    let end = if offset + size > hb.len() { hb.len() } else { offset + size }
+                    fuse_reply_ok(fuse_fd, unique, hb.view_range(offset, end))
+                }
+                continue
+            }
+            if kind != 4u8 {
+                fuse_reply_err(fuse_fd, unique, std.os.ENOENT)
+                continue
+            }
+            let qp = json_quote(rpath)
+            let resp = match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"read\",\"path\":$qp,\"offset\":$offset,\"size\":$size}", []) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    fuse_reply_err(fuse_fd, unique, e)
+                    continue
+                }
+            }
+            let err = parse_errno_resp(resp.meta_json)
+            if err != 0 {
+                fuse_reply_err(fuse_fd, unique, err)
+            } else {
+                fuse_reply_ok(fuse_fd, unique, resp.data.view_of())
+            }
+            continue
+        }
+
+        if opcode == FUSE_OP_WRITE {
+            if body.len() < 40 {
+                fuse_reply_err(fuse_fd, unique, std.os.EINVAL)
+                continue
+            }
+            let offset = le_u64(body, 8)
+            let size = le_u32(body, 16).to_u64()
+            let wend = if 40 + size > body.len() { body.len() } else { 40 + size }
+            let wdata = body[40..wend]
+            let (kind, rpath) = fuse_path_to_remote(fpath, ctx.remote_cwd)
+            if kind == 1u8 || kind == 3u8 {
+                fuse_reply_err(fuse_fd, unique, std.os.EROFS)
+                continue
+            }
+            if kind != 4u8 {
+                fuse_reply_err(fuse_fd, unique, std.os.ENOENT)
+                continue
+            }
+            ensure_remote_agents_dir(fpath, ctx, write_lock, fs_rpc, fs_wake, closed)
+            ftbl.with { mut t => fuse_table_invalidate(mut t) }
+            let qp = json_quote(rpath)
+            let resp = match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"write\",\"path\":$qp,\"offset\":$offset}", wdata) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    fuse_reply_err(fuse_fd, unique, e)
+                    continue
+                }
+            }
+            let cur = std.json.Cursor.new(std.bytes.of_str(resp.meta_json).view_of())
+            let err = (cur.i64_or("errno", 0) catch { std.json.Bad { .. } => std.os.EIO.to_i64() }).to_i32()
+            if err != 0 {
+                fuse_reply_err(fuse_fd, unique, err)
+            } else {
+                let written = (cur.u64_or("written", wdata.len()) catch { std.json.Bad { .. } => wdata.len() }).to_u32()
+                let rep = std.bytes.Bytes.with_capacity(8)
+                rep.push_u32_le(written)
+                rep.push_u32_le(0u32)
+                fuse_reply_ok(fuse_fd, unique, rep.view_of())
+            }
+            continue
+        }
+
+        if opcode == FUSE_OP_CREATE {
+            if body.len() < 16 {
+                fuse_reply_err(fuse_fd, unique, std.os.EINVAL)
+                continue
+            }
+            let mode = le_u32(body, 4) & 4095u32
+            let (name, _) = extract_cstr(body, 16)
+            let child = join_fuse_path(fpath, name)
+            let (kind, rpath) = fuse_path_to_remote(child, ctx.remote_cwd)
+            if kind == 1u8 || kind == 3u8 {
+                fuse_reply_err(fuse_fd, unique, std.os.EROFS)
+                continue
+            }
+            if kind != 4u8 {
+                fuse_reply_err(fuse_fd, unique, std.os.ENOENT)
+                continue
+            }
+            ensure_remote_agents_dir(child, ctx, write_lock, fs_rpc, fs_wake, closed)
+            ftbl.with { mut t => fuse_table_invalidate(mut t) }
+            let qp = json_quote(rpath)
+            let resp = match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"create\",\"path\":$qp,\"mode\":$mode}", []) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    fuse_reply_err(fuse_fd, unique, e)
+                    continue
+                }
+            }
+            let err = parse_errno_resp(resp.meta_json)
+            if err != 0 {
+                fuse_reply_err(fuse_fd, unique, err)
+                continue
+            }
+            match fetch_getattr(child, ctx, write_lock, fs_rpc, fs_wake, closed, ftbl) {
+                .Ok(st) => {
+                    let cino = ftbl.with { mut t => fuse_table_intern(mut t, child) }
+                    let rep = std.bytes.Bytes.with_capacity(144)
+                    push_fuse_entry_out(mut rep, cino, st, ctx.local_uid, ctx.local_gid)
+                    push_fuse_open_out(mut rep)
+                    fuse_reply_ok(fuse_fd, unique, rep.view_of())
+                }
+                .Err(e) => fuse_reply_err(fuse_fd, unique, e),
+            }
+            continue
+        }
+
+        if opcode == FUSE_OP_SETATTR {
+            if body.len() < 88 {
+                fuse_reply_err(fuse_fd, unique, std.os.EINVAL)
+                continue
+            }
+            let valid = le_u32(body, 0)
+            let new_size = le_u64(body, 16)
+            let atime_s = le_u64(body, 32)
+            let mtime_s = le_u64(body, 40)
+            let atime_ns_p = le_u32(body, 56).to_u64()
+            let mtime_ns_p = le_u32(body, 60).to_u64()
+            let new_mode = le_u32(body, 68) & 4095u32
+
+            let (kind, rpath) = fuse_path_to_remote(fpath, ctx.remote_cwd)
+            if kind == 1u8 || kind == 3u8 {
+                fuse_reply_err(fuse_fd, unique, std.os.EROFS)
+                continue
+            }
+            if kind == 4u8 {
+                ftbl.with { mut t => fuse_table_invalidate(mut t) }
+                let qp = json_quote(rpath)
+                if (valid & FATTR_SIZE) != 0u32 {
+                    match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"truncate\",\"path\":$qp,\"size\":$new_size}", []) {
+                        .Ok(r) => {
+                            let e = parse_errno_resp(r.meta_json)
+                            if e != 0 {
+                                fuse_reply_err(fuse_fd, unique, e)
+                                continue
+                            }
+                        }
+                        .Err(e) => {
+                            fuse_reply_err(fuse_fd, unique, e)
+                            continue
+                        }
+                    }
+                }
+                if (valid & FATTR_MODE) != 0u32 {
+                    match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"chmod\",\"path\":$qp,\"mode\":$new_mode}", []) {
+                        .Ok(r) => {
+                            let e = parse_errno_resp(r.meta_json)
+                            if e != 0 {
+                                fuse_reply_err(fuse_fd, unique, e)
+                                continue
+                            }
+                        }
+                        .Err(e) => {
+                            fuse_reply_err(fuse_fd, unique, e)
+                            continue
+                        }
+                    }
+                }
+                if (valid & (FATTR_ATIME | FATTR_MTIME | FATTR_ATIME_NOW | FATTR_MTIME_NOW)) != 0u32 {
+                    let ans: i64 = if (valid & FATTR_ATIME_NOW) != 0u32 {
+                        -2
+                    } else if (valid & FATTR_ATIME) != 0u32 {
+                        (atime_s * 1000000000u64 + atime_ns_p).to_i64()
+                    } else {
+                        -1
+                    }
+                    let mns: i64 = if (valid & FATTR_MTIME_NOW) != 0u32 {
+                        -2
+                    } else if (valid & FATTR_MTIME) != 0u32 {
+                        (mtime_s * 1000000000u64 + mtime_ns_p).to_i64()
+                    } else {
+                        -1
+                    }
+                    let _ = session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"utimens\",\"path\":$qp,\"atime_ns\":$ans,\"mtime_ns\":$mns}", [])
+                }
+            }
+
+            match fetch_getattr(fpath, ctx, write_lock, fs_rpc, fs_wake, closed, ftbl) {
+                .Ok(st) => {
+                    let rep = std.bytes.Bytes.with_capacity(104)
+                    push_fuse_attr_out(mut rep, nodeid, st, ctx.local_uid, ctx.local_gid)
+                    fuse_reply_ok(fuse_fd, unique, rep.view_of())
+                }
+                .Err(e) => fuse_reply_err(fuse_fd, unique, e),
+            }
+            continue
+        }
+
+        if opcode == FUSE_OP_MKDIR {
+            if body.len() < 8 {
+                fuse_reply_err(fuse_fd, unique, std.os.EINVAL)
+                continue
+            }
+            let mode = le_u32(body, 0) & 4095u32
+            let (name, _) = extract_cstr(body, 8)
+            let child = join_fuse_path(fpath, name)
+            let (kind, rpath) = fuse_path_to_remote(child, ctx.remote_cwd)
+            if kind != 2u8 && kind != 4u8 {
+                fuse_reply_err(fuse_fd, unique, std.os.EROFS)
+                continue
+            }
+            ensure_remote_agents_dir(child, ctx, write_lock, fs_rpc, fs_wake, closed)
+            ftbl.with { mut t => fuse_table_invalidate(mut t) }
+            let qp = json_quote(rpath)
+            let resp = match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"mkdir\",\"path\":$qp,\"mode\":$mode}", []) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    fuse_reply_err(fuse_fd, unique, e)
+                    continue
+                }
+            }
+            let err = parse_errno_resp(resp.meta_json)
+            if err != 0 && !(kind == 2u8 && err == std.os.EEXIST) {
+                fuse_reply_err(fuse_fd, unique, err)
+                continue
+            }
+            match fetch_getattr(child, ctx, write_lock, fs_rpc, fs_wake, closed, ftbl) {
+                .Ok(st) => {
+                    let cino = ftbl.with { mut t => fuse_table_intern(mut t, child) }
+                    let rep = std.bytes.Bytes.with_capacity(128)
+                    push_fuse_entry_out(mut rep, cino, st, ctx.local_uid, ctx.local_gid)
+                    fuse_reply_ok(fuse_fd, unique, rep.view_of())
+                }
+                .Err(e) => fuse_reply_err(fuse_fd, unique, e),
+            }
+            continue
+        }
+
+        if opcode == FUSE_OP_UNLINK || opcode == FUSE_OP_RMDIR {
+            let (name, _) = extract_cstr(body, 0)
+            let child = join_fuse_path(fpath, name)
+            let (kind, rpath) = fuse_path_to_remote(child, ctx.remote_cwd)
+            if kind != 4u8 {
+                fuse_reply_err(fuse_fd, unique, std.os.EROFS)
+                continue
+            }
+            ftbl.with { mut t => fuse_table_invalidate(mut t) }
+            let op_name = if opcode == FUSE_OP_UNLINK { "unlink" } else { "rmdir" }
+            let qp = json_quote(rpath)
+            match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"$op_name\",\"path\":$qp}", []) {
+                .Ok(r) => {
+                    let err = parse_errno_resp(r.meta_json)
+                    if err != 0 { fuse_reply_err(fuse_fd, unique, err) } else { fuse_reply_ok(fuse_fd, unique, []) }
+                }
+                .Err(e) => fuse_reply_err(fuse_fd, unique, e),
+            }
+            continue
+        }
+
+        if opcode == FUSE_OP_RENAME || opcode == FUSE_OP_RENAME2 {
+            let hdr_sz: u64 = if opcode == FUSE_OP_RENAME2 { 16 } else { 8 }
+            if body.len() < hdr_sz {
+                fuse_reply_err(fuse_fd, unique, std.os.EINVAL)
+                continue
+            }
+            let newdir_ino = le_u64(body, 0)
+            let rflags = if opcode == FUSE_OP_RENAME2 { le_u32(body, 8) } else { 0u32 }
+            let (old_name, next_off) = extract_cstr(body, hdr_sz)
+            let (new_name, _) = extract_cstr(body, next_off)
+            let newdir_opt = ftbl.with { t => t.ino_to_path.lookup(newdir_ino) }
+            let .Some(newdir_path) = newdir_opt else {
+                fuse_reply_err(fuse_fd, unique, std.os.ENOENT)
+                continue
+            }
+            let old_f = join_fuse_path(fpath, old_name)
+            let new_f = join_fuse_path(newdir_path, new_name)
+            let (k1, r1) = fuse_path_to_remote(old_f, ctx.remote_cwd)
+            let (k2, r2) = fuse_path_to_remote(new_f, ctx.remote_cwd)
+            if k1 != 4u8 || k2 != 4u8 {
+                fuse_reply_err(fuse_fd, unique, std.os.EROFS)
+                continue
+            }
+            ensure_remote_agents_dir(new_f, ctx, write_lock, fs_rpc, fs_wake, closed)
+            ftbl.with { mut t => fuse_table_invalidate(mut t) }
+            let q1 = json_quote(r1)
+            let q2 = json_quote(r2)
+            match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"rename\",\"old\":$q1,\"new\":$q2,\"flags\":$rflags}", []) {
+                .Ok(r) => {
+                    let err = parse_errno_resp(r.meta_json)
+                    if err != 0 {
+                        fuse_reply_err(fuse_fd, unique, err)
+                    } else {
+                        ftbl.with { mut t => fuse_table_rename_path(mut t, old_f, new_f) }
+                        fuse_reply_ok(fuse_fd, unique, [])
+                    }
+                }
+                .Err(e) => fuse_reply_err(fuse_fd, unique, e),
+            }
+            continue
+        }
+
+        if opcode == FUSE_OP_READLINK {
+            let (kind, rpath) = fuse_path_to_remote(fpath, ctx.remote_cwd)
+            if kind != 4u8 {
+                fuse_reply_err(fuse_fd, unique, std.os.EINVAL)
+                continue
+            }
+            let qp = json_quote(rpath)
+            let resp = match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"readlink\",\"path\":$qp}", []) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    fuse_reply_err(fuse_fd, unique, e)
+                    continue
+                }
+            }
+            let cur = std.json.Cursor.new(std.bytes.of_str(resp.meta_json).view_of())
+            let err = (cur.i64_or("errno", 0) catch { std.json.Bad { .. } => std.os.EIO.to_i64() }).to_i32()
+            if err != 0 {
+                fuse_reply_err(fuse_fd, unique, err)
+                continue
+            }
+            let target = json_str_or(cur, "target", "")
+            // Rewrite absolute symlink targets so they stay on jump, never leaking to local host
+            let mapped = rewrite_symlink_target(target, ctx)
+            let mb = std.bytes.of_str(mapped)
+            fuse_reply_ok(fuse_fd, unique, mb.view_of())
+            continue
+        }
+
+        if opcode == FUSE_OP_SYMLINK {
+            let (name, next_off) = extract_cstr(body, 0)
+            let (raw_target, _) = extract_cstr(body, next_off)
+            let child = join_fuse_path(fpath, name)
+            let (kind, rpath) = fuse_path_to_remote(child, ctx.remote_cwd)
+            if kind != 4u8 {
+                fuse_reply_err(fuse_fd, unique, std.os.EROFS)
+                continue
+            }
+            let target = map_local_to_remote_text(raw_target, text_ctx)
+            ensure_remote_agents_dir(child, ctx, write_lock, fs_rpc, fs_wake, closed)
+            ftbl.with { mut t => fuse_table_invalidate(mut t) }
+            let qt = json_quote(target)
+            let ql = json_quote(rpath)
+            let resp = match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"symlink\",\"target\":$qt,\"linkpath\":$ql}", []) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    fuse_reply_err(fuse_fd, unique, e)
+                    continue
+                }
+            }
+            let err = parse_errno_resp(resp.meta_json)
+            if err != 0 {
+                fuse_reply_err(fuse_fd, unique, err)
+                continue
+            }
+            match fetch_getattr(child, ctx, write_lock, fs_rpc, fs_wake, closed, ftbl) {
+                .Ok(st) => {
+                    let cino = ftbl.with { mut t => fuse_table_intern(mut t, child) }
+                    let rep = std.bytes.Bytes.with_capacity(128)
+                    push_fuse_entry_out(mut rep, cino, st, ctx.local_uid, ctx.local_gid)
+                    fuse_reply_ok(fuse_fd, unique, rep.view_of())
+                }
+                .Err(e) => fuse_reply_err(fuse_fd, unique, e),
+            }
+            continue
+        }
+
+        if opcode == FUSE_OP_STATFS {
+            let (kind, rpath) = fuse_path_to_remote(fpath, ctx.remote_cwd)
+            let qp = if kind == 4u8 { json_quote(rpath) } else { json_quote(ctx.remote_cwd) }
+            let resp = match session_fs_rpc(ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"statfs\",\"path\":$qp}", []) {
+                .Ok(r) => r,
+                .Err(e) => {
+                    fuse_reply_err(fuse_fd, unique, e)
+                    continue
+                }
+            }
+            let cur = std.json.Cursor.new(std.bytes.of_str(resp.meta_json).view_of())
+            let err = (cur.i64_or("errno", 0) catch { std.json.Bad { .. } => std.os.EIO.to_i64() }).to_i32()
+            if err != 0 {
+                fuse_reply_err(fuse_fd, unique, err)
+                continue
+            }
+            let rep = std.bytes.Bytes.zeroed(80)
+            rep.put_u64_le(0, cur.u64_or("blocks", 0) catch { std.json.Bad { .. } => 0 })
+            rep.put_u64_le(8, cur.u64_or("bfree", 0) catch { std.json.Bad { .. } => 0 })
+            rep.put_u64_le(16, cur.u64_or("bavail", 0) catch { std.json.Bad { .. } => 0 })
+            rep.put_u64_le(24, cur.u64_or("files", 0) catch { std.json.Bad { .. } => 0 })
+            rep.put_u64_le(32, cur.u64_or("ffree", 0) catch { std.json.Bad { .. } => 0 })
+            rep.put_u32_le(40, (cur.u64_or("bsize", 4096) catch { std.json.Bad { .. } => 4096 }).to_u32())
+            rep.put_u32_le(44, (cur.u64_or("namemax", 255) catch { std.json.Bad { .. } => 255 }).to_u32())
+            rep.put_u32_le(48, (cur.u64_or("frsize", 4096) catch { std.json.Bad { .. } => 4096 }).to_u32())
+            fuse_reply_ok(fuse_fd, unique, rep.view_of())
+            continue
+        }
+
+        fuse_reply_err(fuse_fd, unique, std.os.ENOSYS)
+    }
+}

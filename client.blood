@@ -1,0 +1,744 @@
+namespace agy_jump;
+
+// Standalone jump client (`agy` binary deployed to `ssh jump:~/.local/bin/agy`).
+// Runs natively on Linux x86_64 (GLIBC <= 2.34, portable across modern Linux distros).
+
+priv struct ClientExecTable {
+    pub pids: Map<u32, i32>,
+    pub stdin_q: Map<u32, Vec<std.bytes.Bytes>>,
+    pub stdin_eof: Map<u32, bool>,
+}
+
+priv struct FsJob {
+    pub req_id: u32,
+    pub payload: std.bytes.Bytes,
+}
+
+priv struct ExecJob {
+    pub exec_id: u32,
+    pub cmd: str,
+    pub cwd: str,
+}
+
+priv fn load_client_port_and_token() -> (u16, str) needs { std.sys.Env, std.sys.Fs } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let sdir = "$home/.local/state/agy-jump"
+    let port = DEFAULT_PORT
+
+    let cfg_txt = read_text_opt("$sdir/config.json") ?? ""
+    if !cfg_txt.is_empty() {
+        let cb = std.bytes.of_str(cfg_txt)
+        let cur = std.json.Cursor.new(cb.view_of())
+        port = (cur.u64_or("port", DEFAULT_PORT.to_u64()) catch { std.json.Bad { .. } => DEFAULT_PORT.to_u64() }).to_u16()
+    }
+    if std.sys.Env.var("AGY_JUMP_PORT") is .Some(ps) && !ps.is_empty() {
+        port = (std.num.parse_u64(ps) catch {
+            std.Malformed { .. } => port.to_u64()
+            std.Overflow { .. } => port.to_u64()
+        }).to_u16()
+    }
+
+    let tok = (std.sys.Env.var("AGY_JUMP_TOKEN") ?? "").trim()
+    if tok.is_empty() {
+        tok = (read_text_opt("$sdir/token") ?? "").trim()
+    }
+    (port, tok)
+}
+
+priv fn handle_local_fs_op(meta_json: str, data: [u8]) -> (str, std.bytes.Bytes) needs { std.os.Libc, Posix } {
+    let mb = std.bytes.of_str(meta_json)
+    let cur = std.json.Cursor.new(mb.view_of())
+    let op = json_str_or(cur, "op", "")
+
+    if op == "getattr" {
+        let path = json_str_or(cur, "path", "")
+        return match posix_lstat(path) {
+            .Ok(st) => (
+                "{\"errno\":0,\"mode\":${st.mode},\"size\":${st.size},\"atime_ns\":${st.atime_ns},\"mtime_ns\":${st.mtime_ns},\"ctime_ns\":${st.ctime_ns},\"nlink\":${st.nlink},\"ino\":${st.ino}}",
+                std.bytes.Bytes.new(),
+            ),
+            .Err(code) => ("{\"errno\":$code}", std.bytes.Bytes.new()),
+        }
+    }
+
+    if op == "readdir" {
+        let path = json_str_or(cur, "path", "")
+        return match posix_readdir(path) {
+            .Ok(items) => {
+                let out = std.bytes.Bytes.with_capacity(64 + items.len() * 48)
+                out.push_str("{\"errno\":0,\"entries\":[")
+                for i in 0..items.len() {
+                    if i > 0 {
+                        out.push_byte(44u8)
+                    }
+                    let it = items[i]
+                    out.push_byte(91u8)
+                    std.json.push_str(mut out, it.name)
+                    out.push_str(",${it.mode},${it.size},${it.mtime_ns},${it.nlink},${it.ino}]")
+                }
+                out.push_str("]}")
+                let s = out.to_str() catch { std.Malformed { .. } => "{\"errno\":0,\"entries\":[]}" }
+                (s, std.bytes.Bytes.new())
+            }
+            .Err(code) => ("{\"errno\":$code}", std.bytes.Bytes.new()),
+        }
+    }
+
+    if op == "read" {
+        let path = json_str_or(cur, "path", "")
+        let offset = cur.u64_or("offset", 0) catch { std.json.Bad { .. } => 0 }
+        let raw_size = cur.u64_or("size", 65536) catch { std.json.Bad { .. } => 65536 }
+        let size = if raw_size > 4194304 { 4194304 } else { raw_size }
+        let fd = try {
+            std.os.Libc.open(path, O_RDONLY | O_CLOEXEC, 0u32)?
+        } catch {
+            std.os.Errno { code } => return ("{\"errno\":$code}", std.bytes.Bytes.new())
+        }
+        defer {
+            let _ = Posix.close_raw(fd)
+        }
+        let buf = std.bytes.Bytes.zeroed(size)
+        let n = try {
+            std.os.Libc.pread(fd, mut buf.slice_mut(0, size), offset.to_i64())?
+        } catch {
+            std.os.Errno { code } => return ("{\"errno\":$code}", std.bytes.Bytes.new())
+        }
+        if n < 0 {
+            return ("{\"errno\":${std.os.EIO}}", std.bytes.Bytes.new())
+        }
+        buf.truncate(n.to_u64())
+        return ("{\"errno\":0}", buf)
+    }
+
+    if op == "write" {
+        let path = json_str_or(cur, "path", "")
+        let offset = cur.u64_or("offset", 0) catch { std.json.Bad { .. } => 0 }
+        let fd = try {
+            std.os.Libc.open(path, O_WRONLY | O_CREAT | O_CLOEXEC, 420u32)?
+        } catch {
+            std.os.Errno { code } => return ("{\"errno\":$code}", std.bytes.Bytes.new())
+        }
+        defer {
+            let _ = Posix.close_raw(fd)
+        }
+        let n = try {
+            Posix.pwrite(fd, data, offset.to_i64())?
+        } catch {
+            std.os.Errno { code } => return ("{\"errno\":$code}", std.bytes.Bytes.new())
+        }
+        return ("{\"errno\":0,\"written\":$n}", std.bytes.Bytes.new())
+    }
+
+    if op == "create" {
+        let path = json_str_or(cur, "path", "")
+        let mode = (cur.u64_or("mode", 420) catch { std.json.Bad { .. } => 420 }).to_u32() & 4095u32
+        let fd = try {
+            std.os.Libc.open(path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, mode)?
+        } catch {
+            std.os.Errno { code } => return ("{\"errno\":$code}", std.bytes.Bytes.new())
+        }
+        let _ = Posix.close_raw(fd)
+        return ("{\"errno\":0}", std.bytes.Bytes.new())
+    }
+
+    if op == "truncate" {
+        let path = json_str_or(cur, "path", "")
+        let size = cur.u64_or("size", 0) catch { std.json.Bad { .. } => 0 }
+        return match posix_truncate(path, size.to_i64()) {
+            .Ok(_) => ("{\"errno\":0}", std.bytes.Bytes.new()),
+            .Err(code) => ("{\"errno\":$code}", std.bytes.Bytes.new()),
+        }
+    }
+
+    if op == "unlink" {
+        let path = json_str_or(cur, "path", "")
+        let _ = try {
+            std.os.Libc.unlink(path)?
+        } catch {
+            std.os.Errno { code } => return ("{\"errno\":$code}", std.bytes.Bytes.new())
+        }
+        return ("{\"errno\":0}", std.bytes.Bytes.new())
+    }
+
+    if op == "mkdir" {
+        let path = json_str_or(cur, "path", "")
+        let mode = (cur.u64_or("mode", 493) catch { std.json.Bad { .. } => 493 }).to_u32() & 4095u32
+        return match posix_mkdir(path, mode) {
+            .Ok(_) => ("{\"errno\":0}", std.bytes.Bytes.new()),
+            .Err(code) => ("{\"errno\":$code}", std.bytes.Bytes.new()),
+        }
+    }
+
+    if op == "rmdir" {
+        let path = json_str_or(cur, "path", "")
+        return match posix_rmdir(path) {
+            .Ok(_) => ("{\"errno\":0}", std.bytes.Bytes.new()),
+            .Err(code) => ("{\"errno\":$code}", std.bytes.Bytes.new()),
+        }
+    }
+
+    if op == "rename" {
+        let old_p = json_str_or(cur, "old", "")
+        let new_p = json_str_or(cur, "new", "")
+        let flags = (cur.u64_or("flags", 0) catch { std.json.Bad { .. } => 0 }).to_u32()
+        return match posix_rename(old_p, new_p, flags) {
+            .Ok(_) => ("{\"errno\":0}", std.bytes.Bytes.new()),
+            .Err(code) => ("{\"errno\":$code}", std.bytes.Bytes.new()),
+        }
+    }
+
+    if op == "chmod" {
+        let path = json_str_or(cur, "path", "")
+        let mode = (cur.u64_or("mode", 420) catch { std.json.Bad { .. } => 420 }).to_u32() & 4095u32
+        return match posix_chmod(path, mode) {
+            .Ok(_) => ("{\"errno\":0}", std.bytes.Bytes.new()),
+            .Err(code) => ("{\"errno\":$code}", std.bytes.Bytes.new()),
+        }
+    }
+
+    if op == "utimens" {
+        let path = json_str_or(cur, "path", "")
+        let ans = cur.i64_or("atime_ns", -1) catch { std.json.Bad { .. } => -1 }
+        let mns = cur.i64_or("mtime_ns", -1) catch { std.json.Bad { .. } => -1 }
+        return match posix_utimens(path, ans, mns) {
+            .Ok(_) => ("{\"errno\":0}", std.bytes.Bytes.new()),
+            .Err(code) => ("{\"errno\":$code}", std.bytes.Bytes.new()),
+        }
+    }
+
+    if op == "readlink" {
+        let path = json_str_or(cur, "path", "")
+        return match posix_readlink(path) {
+            .Ok(t) => {
+                let qt = json_quote(t)
+                ("{\"errno\":0,\"target\":$qt}", std.bytes.Bytes.new())
+            }
+            .Err(code) => ("{\"errno\":$code}", std.bytes.Bytes.new()),
+        }
+    }
+
+    if op == "symlink" {
+        let target = json_str_or(cur, "target", "")
+        let linkpath = json_str_or(cur, "linkpath", "")
+        return match posix_symlink(target, linkpath) {
+            .Ok(_) => ("{\"errno\":0}", std.bytes.Bytes.new()),
+            .Err(code) => ("{\"errno\":$code}", std.bytes.Bytes.new()),
+        }
+    }
+
+    if op == "statfs" {
+        let path = cur.str_or("path", "/") catch { std.json.Bad { .. } => "/" }
+        return match posix_statvfs(path) {
+            .Ok(sv) => (
+                "{\"errno\":0,\"bsize\":${sv.bsize},\"frsize\":${sv.frsize},\"blocks\":${sv.blocks},\"bfree\":${sv.bfree},\"bavail\":${sv.bavail},\"files\":${sv.files},\"ffree\":${sv.ffree},\"namemax\":${sv.namemax}}",
+                std.bytes.Bytes.new(),
+            ),
+            .Err(code) => ("{\"errno\":$code}", std.bytes.Bytes.new()),
+        }
+    }
+
+    ("{\"errno\":${std.os.ENOSYS}}", std.bytes.Bytes.new())
+}
+
+priv fn run_local_exec_job(
+    move job: ExecJob,
+    fallback_cwd: str,
+    conn_fd: i32,
+    write_lock: std.sync.Mutex<bool>,
+    exec_tbl: std.sync.Mutex<ClientExecTable>,
+    done: std.sync.Atomic<bool>,
+) needs { std.sys.Fs, std.sys.Process, Posix } {
+    let eff_cwd = if !job.cwd.is_empty() && (std.sys.Fs.exists(job.cwd) catch { std.sys.IoError { .. } => false }) {
+        job.cwd.clone()
+    } else {
+        fallback_cwd.clone()
+    }
+    let cmd = std.sys.Command {
+        program: "/bin/bash",
+        args: ["-c", job.cmd.clone()],
+        cwd: eff_cwd,
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0,
+    }
+    let opts = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let child_opt: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(cmd, opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match move child_opt {
+        .Some(child) => {
+            let cpid = child.pid().to_i32()
+            exec_tbl.with { mut t =>
+                t.pids.insert(job.exec_id, cpid)
+            }
+            let out_buf = std.bytes.Bytes.new()
+            let err_buf = std.bytes.Bytes.new()
+            let stdin_open = true
+
+            while true {
+                if done.load(.Acquire) {
+                    if cpid > 0 {
+                        let _ = Posix.kill(0 - cpid, SIGTERM_NUM) catch { std.os.Errno { .. } => 0 }
+                    }
+                    break
+                }
+                if stdin_open {
+                    let (chunks, is_eof) = exec_tbl.with { mut t =>
+                        let cs = match t.stdin_q.remove(job.exec_id) {
+                            .Some(v) => v,
+                            .None => [],
+                        }
+                        let eof = t.stdin_eof.lookup(job.exec_id) ?? false
+                        (cs, eof)
+                    }
+                    for i in 0..chunks.len() {
+                        let _ = child.write_all(chunks[i].view_of()) catch {
+                            std.sys.IoError { .. } => { stdin_open = false }
+                        }
+                    }
+                    if is_eof && stdin_open {
+                        child.close_stdin()
+                        stdin_open = false
+                    }
+                }
+
+                out_buf.clear()
+                let n1 = child.read_stdout_within(mut out_buf, 15000000u64) catch { std.sys.IoError { .. } => 0u64 }
+                if n1 > 0 {
+                    let _ = write_lock.with { _ =>
+                        send_frame_fd(conn_fd, MSG_EXEC_STDOUT, job.exec_id, out_buf.view_of())
+                    }
+                }
+                err_buf.clear()
+                let n2 = child.read_stderr_within(mut err_buf, 5000000u64) catch { std.sys.IoError { .. } => 0u64 }
+                if n2 > 0 {
+                    let _ = write_lock.with { _ =>
+                        send_frame_fd(conn_fd, MSG_EXEC_STDERR, job.exec_id, err_buf.view_of())
+                    }
+                }
+
+                if (child.try_wait() catch { std.sys.IoError { .. } => .None }) is .Some(_) {
+                    while true {
+                        out_buf.clear()
+                        let r1 = child.read_stdout_some(mut out_buf) catch { std.sys.IoError { .. } => 0u64 }
+                        if r1 == 0 { break }
+                        let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_EXEC_STDOUT, job.exec_id, out_buf.view_of()) }
+                    }
+                    while true {
+                        err_buf.clear()
+                        let r2 = child.read_stderr_some(mut err_buf) catch { std.sys.IoError { .. } => 0u64 }
+                        if r2 == 0 { break }
+                        let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_EXEC_STDERR, job.exec_id, err_buf.view_of()) }
+                    }
+                    break
+                }
+            }
+
+            let ex = child.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Code { code: 1u8 } }
+            exec_tbl.with { mut t =>
+                let _ = t.pids.remove(job.exec_id)
+                let _ = t.stdin_q.remove(job.exec_id)
+                let _ = t.stdin_eof.remove(job.exec_id)
+            }
+            let rc: i64 = match ex {
+                .Code { code } => code.to_i64(),
+                .Signal { number } => 128 + number.to_i64(),
+                .Unknown => 1,
+            }
+            let _ = write_lock.with { _ =>
+                send_str_frame_fd(conn_fd, MSG_EXEC_EXIT, job.exec_id, "{\"code\":$rc}")
+            }
+        }
+        .None => {
+            let _ = write_lock.with { _ =>
+                let _ = send_str_frame_fd(conn_fd, MSG_EXEC_STDERR, job.exec_id, "agy-jump: failed to spawn /bin/bash\n")
+                send_str_frame_fd(conn_fd, MSG_EXEC_EXIT, job.exec_id, "{\"code\":127}")
+            }
+        }
+    }
+}
+
+priv fn print_client_help() needs { std.sys.Stdio } {
+    let txt = "agy (via agy-jump pure-Blood bridge)\n\n"
+    txt.push("Runs Antigravity CLI (`agy`) on your main machine while operating on this\n")
+    txt.push("host's files, git repos, and shell commands.\n\n")
+    txt.push("Bridge meta-commands:\n")
+    txt.push("  agy +doctor    Check bridge connection, host agy auth, and environment\n")
+    txt.push("  agy +status    Show host bridge status and active sessions\n")
+    txt.push("  agy +version   Show bridge protocol and host agy CLI version\n")
+    txt.push("  agy +help      Show this help\n\n")
+    txt.push("All other arguments pass directly to Antigravity CLI (`agy --help`).\n")
+    write_stdout_str(txt)
+}
+
+pub fn run_client(cli_args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Tty,
+    std.sys.Signals,
+    std.tasks.Tasks,
+    std.os.Libc,
+    Posix,
+} {
+    std.sys.Process.ignore_sigpipe()
+
+    if !cli_args.is_empty() && cli_args[0] == "+help" {
+        print_client_help()
+        return 0u8
+    }
+
+    let (port, token) = load_client_port_and_token()
+    if token.is_empty() {
+        std.sys.Stdio.eprintln("agy-jump: missing auth token at ~/.local/state/agy-jump/token")
+        std.sys.Stdio.eprintln("On your main machine, run: agy-jump-host install-jump")
+        return 1u8
+    }
+
+    let conn = try {
+        std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("agy-jump: cannot reach bridge at 127.0.0.1:$port.")
+            std.sys.Stdio.eprintln("Make sure `agy-jump-host` is running on your main machine:")
+            std.sys.Stdio.eprintln("  systemctl --user status agy-jump-host")
+            std.sys.Stdio.eprintln("  agy-jump-host doctor")
+            return 1u8
+        }
+    }
+    let conn_fd = std.os.Fd.borrow(conn).raw_fd()
+    defer {
+        std.sys.Net.close_quiet(move conn)
+    }
+
+    let is_tty = std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1)
+    let tty_fd_opt: Option<std.os.Fd> = if is_tty {
+        try { Option.Some(std.sys.Fs.open("/dev/tty", .ReadWrite)?) } catch { std.sys.IoError { .. } => Option.None }
+    } else {
+        Option.None
+    }
+
+    let rows: u16 = 24u16
+    let cols: u16 = 80u16
+    if tty_fd_opt is .Some(tfd) {
+        let ws_opt: Option<std.sys.Winsize> = try { .Some(std.sys.Tty.winsize(tfd)?) } catch { std.sys.IoError { .. } => .None }
+        if ws_opt is .Some(ws) {
+            if ws.rows > 0u16 { rows = ws.rows }
+            if ws.cols > 0u16 { cols = ws.cols }
+        }
+    }
+
+    let cwd = posix_getcwd()
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let user = std.sys.Env.var("USER") ?? "user"
+    let hostname = std.sys.Env.hostname() catch { std.sys.IoError { .. } => posix_hostname() }
+    let os_info = posix_os_string()
+
+    // Build env subset JSON
+    let env_b = std.bytes.Bytes.new()
+    env_b.push_byte(123u8)
+    let env_keys: Vec<str> = ["TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "NO_COLOR", "FORCE_COLOR"]
+    let first_env = true
+    for i in 0..env_keys.len() {
+        let ek = env_keys[i]
+        if std.sys.Env.var(ek) is .Some(ev) {
+            if !first_env { env_b.push_byte(44u8) }
+            std.json.push_str(mut env_b, ek)
+            env_b.push_byte(58u8)
+            std.json.push_str(mut env_b, ev)
+            first_env = false
+        }
+    }
+    env_b.push_byte(125u8)
+    let env_json = env_b.to_str() catch { std.Malformed { .. } => "{}" }
+
+    // Build HELLO_REQ JSON
+    let hello = "{\"version\":$PROTOCOL_VERSION,\"token\":${json_quote(token)},\"args\":${std.json.encode(cli_args)},\"cwd\":${json_quote(cwd)},\"home\":${json_quote(home)},\"user\":${json_quote(user)},\"hostname\":${json_quote(hostname)},\"os\":${json_quote(os_info)},\"is_tty\":$is_tty,\"rows\":$rows,\"cols\":$cols,\"env\":$env_json}"
+    if send_str_frame_fd(conn_fd, MSG_HELLO_REQ, 0, hello) is .Err(_) {
+        std.sys.Stdio.eprintln("agy-jump: failed to send handshake")
+        close_fd_opt(move tty_fd_opt)
+        return 1u8
+    }
+
+    if posix_poll_readable(conn_fd, 15000) <= 0 {
+        std.sys.Stdio.eprintln("agy-jump: handshake timed out")
+        close_fd_opt(move tty_fd_opt)
+        return 1u8
+    }
+    let resp_opt = recv_frame_fd(conn_fd)
+    let .Some(resp) = resp_opt else {
+        std.sys.Stdio.eprintln("agy-jump: bridge closed connection during handshake")
+        close_fd_opt(move tty_fd_opt)
+        return 1u8
+    }
+    if resp.msg_type == MSG_HELLO_ERR {
+        let ec = std.json.Cursor.new(resp.payload.view_of())
+        let em = ec.str_or("error", "unknown error") catch { std.json.Bad { .. } => "unknown error" }
+        std.sys.Stdio.eprintln("agy-jump: $em")
+        close_fd_opt(move tty_fd_opt)
+        return 1u8
+    }
+    if resp.msg_type != MSG_HELLO_OK {
+        std.sys.Stdio.eprintln("agy-jump: unexpected handshake response (${resp.msg_type})")
+        close_fd_opt(move tty_fd_opt)
+        return 1u8
+    }
+
+    // Enter raw mode if interactive TTY
+    let saved_tty: Option<std.sys.TtyMode> = if tty_fd_opt is .Some(tfd) {
+        try { Option.Some(std.sys.Tty.raw_mode(tfd)?) } catch { std.sys.IoError { .. } => Option.None }
+    } else {
+        Option.None
+    }
+
+    // Watch SIGTERM/SIGHUP (and SIGINT only when not in raw TTY mode)
+    let sig_list: Vec<std.sys.Signal> = if is_tty { [.Term, .Hup] } else { [.Int, .Term, .Hup] }
+    let sig_w_opt: Option<std.sys.SignalWatcher> = try {
+        let w = std.sys.Signals.open(sig_list)?
+        .Some(w)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+
+    let write_lock = std.sync.Mutex.new(true)
+    let done = std.sync.Atomic.new(false)
+    let exit_code = std.sync.Atomic.new(0u64)
+    let exec_tbl = std.sync.Mutex.new(ClientExecTable {
+        pids: Map.new(),
+        stdin_q: Map.new(),
+        stdin_eof: Map.new(),
+    })
+
+    let fs_ch = std.sync.Channel.new<FsJob>(64)
+    let exec_ch = std.sync.Channel.new<ExecJob>(32)
+
+    scope {
+        // FS RPC worker pool (2 parallel workers)
+        let t_fs1 = fork {
+            while true {
+                let job = fs_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                if unpack_blob_msg(job.payload.view_of()) is .Some(parts) {
+                    let (rmeta, rdata) = handle_local_fs_op(parts.meta_json, parts.data.view_of())
+                    let blob = pack_blob_msg(rmeta, rdata.view_of())
+                    let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_FS_RESP, job.req_id, blob.view_of()) }
+                } else {
+                    let blob = pack_blob_msg("{\"errno\":${std.os.EIO}}", [])
+                    let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_FS_RESP, job.req_id, blob.view_of()) }
+                }
+            }
+        }
+        let t_fs2 = fork {
+            while true {
+                let job = fs_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                if unpack_blob_msg(job.payload.view_of()) is .Some(parts) {
+                    let (rmeta, rdata) = handle_local_fs_op(parts.meta_json, parts.data.view_of())
+                    let blob = pack_blob_msg(rmeta, rdata.view_of())
+                    let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_FS_RESP, job.req_id, blob.view_of()) }
+                } else {
+                    let blob = pack_blob_msg("{\"errno\":${std.os.EIO}}", [])
+                    let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_FS_RESP, job.req_id, blob.view_of()) }
+                }
+            }
+        }
+
+        // Remote EXEC worker pool (4 parallel concurrent commands)
+        let t_ex1 = fork {
+            while true {
+                let job = exec_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                run_local_exec_job(move job, cwd, conn_fd, write_lock, exec_tbl, done)
+            }
+        }
+        let t_ex2 = fork {
+            while true {
+                let job = exec_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                run_local_exec_job(move job, cwd, conn_fd, write_lock, exec_tbl, done)
+            }
+        }
+        let t_ex3 = fork {
+            while true {
+                let job = exec_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                run_local_exec_job(move job, cwd, conn_fd, write_lock, exec_tbl, done)
+            }
+        }
+        let t_ex4 = fork {
+            while true {
+                let job = exec_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                run_local_exec_job(move job, cwd, conn_fd, write_lock, exec_tbl, done)
+            }
+        }
+
+        // Reader task: receives frames from agy-jump-host and dispatches stdout/stderr/FS/exec/exit
+        let t_rx = fork {
+            while !done.load(.Acquire) {
+                let fopt = recv_frame_fd(conn_fd)
+                let .Some(frame) = fopt else {
+                    if !done.load(.Acquire) {
+                        exit_code.store(1u64, .Release)
+                    }
+                    break
+                }
+                if frame.msg_type == MSG_STDOUT_DATA {
+                    if !frame.payload.is_empty() {
+                        let _ = posix_write_all_fd(1, frame.payload.view_of())
+                    }
+                } else if frame.msg_type == MSG_STDERR_DATA {
+                    if !frame.payload.is_empty() {
+                        let _ = posix_write_all_fd(2, frame.payload.view_of())
+                    }
+                } else if frame.msg_type == MSG_FS_REQ {
+                    let _ = fs_ch.send(FsJob { req_id: frame.stream_id, payload: frame.payload })
+                } else if frame.msg_type == MSG_EXEC_START {
+                    let ec = std.json.Cursor.new(frame.payload.view_of())
+                    let ecmd = json_str_or(ec, "cmd", "")
+                    let ecwd = json_str_or(ec, "cwd", cwd)
+                    let _ = exec_ch.send(ExecJob { exec_id: frame.stream_id, cmd: ecmd, cwd: ecwd })
+                } else if frame.msg_type == MSG_EXEC_STDIN {
+                    exec_tbl.with { mut t =>
+                        let existing = match t.stdin_q.remove(frame.stream_id) {
+                            .Some(v) => v,
+                            .None => [],
+                        }
+                        existing.push(frame.payload)
+                        t.stdin_q.insert(frame.stream_id, move existing)
+                    }
+                } else if frame.msg_type == MSG_EXEC_STDIN_EOF {
+                    exec_tbl.with { mut t =>
+                        t.stdin_eof.insert(frame.stream_id, true)
+                    }
+                } else if frame.msg_type == MSG_EXEC_SIGNAL {
+                    let sc = std.json.Cursor.new(frame.payload.view_of())
+                    let sig = (sc.i64_or("sig", SIGTERM_NUM.to_i64()) catch { std.json.Bad { .. } => SIGTERM_NUM.to_i64() }).to_i32()
+                    let pid_opt = exec_tbl.with { t => t.pids.lookup(frame.stream_id) }
+                    if pid_opt is .Some(pid) && pid > 0 {
+                        let _ = Posix.kill(0 - pid, sig) catch { std.os.Errno { .. } => 0 }
+                    }
+                } else if frame.msg_type == MSG_EXIT {
+                    let ec = std.json.Cursor.new(frame.payload.view_of())
+                    let rc = ec.i64_or("code", 0) catch { std.json.Bad { .. } => 0 }
+                    let u8rc = if rc < 0 { 1u64 } else { (rc & 255).to_u64() }
+                    exit_code.store(u8rc, .Release)
+                    break
+                } else if frame.msg_type == MSG_PING {
+                    let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_PONG, 0, []) }
+                }
+            }
+            done.store(true, .Release)
+            std.sync.Channel.close(fs_ch)
+            std.sync.Channel.close(exec_ch)
+        }
+
+        // Main thread: pump stdin -> MSG_STDIN_DATA + poll terminal resize + watch signals
+        let stdin_buf = std.bytes.Bytes.zeroed(4096)
+        let stdin_eof = false
+        let last_rows = rows
+        let last_cols = cols
+        while !done.load(.Acquire) {
+            // Check signals non-blocking
+            if sig_w_opt is .Some(w) {
+                if (std.sys.Signals.try_recv(w) catch { std.sys.IoError { .. } => .None }) is .Some(sig) {
+                    if !is_tty {
+                        let snum = std.sys.Signal.number(sig)
+                        let _ = write_lock.with { _ => send_str_frame_fd(conn_fd, MSG_SIGNAL, 0, "{\"sig\":$snum}") }
+                    } else {
+                        done.store(true, .Release)
+                        break
+                    }
+                }
+            }
+
+            // Check TTY resize
+            if tty_fd_opt is .Some(tfd) {
+                let ws_opt: Option<std.sys.Winsize> = try { .Some(std.sys.Tty.winsize(tfd)?) } catch { std.sys.IoError { .. } => .None }
+                if ws_opt is .Some(ws) {
+                    if (ws.rows != last_rows || ws.cols != last_cols) && ws.rows > 0u16 && ws.cols > 0u16 {
+                        last_rows = ws.rows
+                        last_cols = ws.cols
+                        let _ = write_lock.with { _ =>
+                            send_str_frame_fd(conn_fd, MSG_RESIZE, 0, "{\"rows\":$last_rows,\"cols\":$last_cols}")
+                        }
+                    }
+                }
+            }
+
+            if stdin_eof {
+                let _ = Posix.usleep(50000u32)
+                continue
+            }
+            let r = posix_poll_readable(0, 50)
+            if r == 0 {
+                continue
+            }
+            if r < 0 {
+                stdin_eof = true
+                let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_STDIN_EOF, 0, []) }
+                continue
+            }
+            let n = try { std.os.Libc.read(0, mut stdin_buf.slice_mut(0, 4096))? } catch {
+                std.os.Errno { code } => {
+                    if code == std.os.EINTR { continue }
+                    stdin_eof = true
+                    let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_STDIN_EOF, 0, []) }
+                    continue
+                }
+            }
+            if n <= 0 {
+                stdin_eof = true
+                let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_STDIN_EOF, 0, []) }
+                continue
+            }
+            let sr = write_lock.with { _ => send_frame_fd(conn_fd, MSG_STDIN_DATA, 0, stdin_buf.view_range(0, n.to_u64())) }
+            if sr is .Err(_) {
+                break
+            }
+        }
+
+        done.store(true, .Release)
+        std.sync.Channel.close(fs_ch)
+        std.sync.Channel.close(exec_ch)
+        let _ = Posix.shutdown(conn_fd, SHUT_RDWR) catch { std.os.Errno { .. } => 0 }
+        std.tasks.Task.join_ok(move t_rx)
+        std.tasks.Task.join_ok(move t_fs1)
+        std.tasks.Task.join_ok(move t_fs2)
+        std.tasks.Task.join_ok(move t_ex1)
+        std.tasks.Task.join_ok(move t_ex2)
+        std.tasks.Task.join_ok(move t_ex3)
+        std.tasks.Task.join_ok(move t_ex4)
+    }
+
+    // Restore TTY immediately
+    if saved_tty is .Some(mode) {
+        if tty_fd_opt is .Some(tfd) {
+            let _ = try { std.sys.Tty.restore(tfd, mode)?; true } catch { std.sys.IoError { .. } => false }
+        }
+    }
+    close_fd_opt(move tty_fd_opt)
+    close_signals_opt(move sig_w_opt)
+
+    // Kill any leftover child process groups
+    exec_tbl.with { t =>
+        let ks = t.pids.keys_view()
+        for i in 0..ks.len() {
+            if t.pids.lookup(ks[i]) is .Some(pid) && pid > 0 {
+                let _ = Posix.kill(0 - pid, SIGTERM_NUM) catch { std.os.Errno { .. } => 0 }
+            }
+        }
+    }
+
+    let rc_final = exit_code.load(.Acquire).to_u8()
+    let _ = std.sync.Mutex.into_inner(move write_lock)
+    let _ = std.sync.Mutex.into_inner(move exec_tbl)
+    std.sync.Channel.release(move fs_ch)
+    std.sync.Channel.release(move exec_ch)
+    rc_final
+}

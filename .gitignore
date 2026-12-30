@@ -1,0 +1,9 @@
+# Compiled native binaries
+/agy-jump
+/agy-jump-client
+
+# Blood local build/store artifacts
+/.blood/
+*.o
+*.a
+*.ir/

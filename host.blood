@@ -1,0 +1,1749 @@
+namespace agy_jump;
+
+// Host daemon, SSH reverse-tunnel supervisor, per-session FUSE + PTY/pipe + exec
+// multiplexer, and management CLI (`serve`, `install-jump`, `doctor`, `status`).
+
+pub const DEFAULT_SSH_HOST: str = "jump"
+pub const DEFAULT_PORT: u16 = 47891u16
+
+priv struct ExecTable {
+    pub next_id: u32,
+    pub fds: Map<u32, i32>,
+}
+
+priv struct HostConfig {
+    pub ssh_hosts: Vec<str>,
+    pub port: u16,
+}
+
+priv fn push_hosts_csv(mut dst: Vec<str>, raw: str) {
+    let start: u64 = 0
+    let n = raw.len()
+    for i in 0..=n {
+        if i == n || raw.byte(i) == 44u8 {
+            let part = raw[start..i].trim()
+            if !part.is_empty() && !dst.contains(part) {
+                dst.push(part.clone())
+            }
+            start = i + 1
+        }
+    }
+}
+
+priv fn host_log(msg: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("[agy-jump-host] $msg")
+}
+
+priv fn home_dir() -> str needs { std.sys.Env } {
+    std.sys.Env.var("HOME") ?? "/tmp"
+}
+
+priv fn state_dir() -> str needs { std.sys.Env } {
+    "${home_dir()}/.local/state/agy-jump"
+}
+
+priv fn token_path() -> str needs { std.sys.Env } {
+    "${state_dir()}/token"
+}
+
+priv fn config_path() -> str needs { std.sys.Env } {
+    "${state_dir()}/config.json"
+}
+
+priv fn cache_ws_root() -> str needs { std.sys.Env } {
+    "${home_dir()}/.cache/agy-jump/ws"
+}
+
+priv fn runtime_root() -> str needs { std.sys.Env, Posix } {
+    let xdg = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !xdg.is_empty() {
+        "$xdg/agy-jump"
+    } else {
+        "/tmp/agy-jump-${Posix.getuid()}"
+    }
+}
+
+priv fn local_bin_path(name: str) -> str needs { std.sys.Env } {
+    "${home_dir()}/.local/bin/$name"
+}
+
+priv fn ensure_token() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random, Posix } {
+    let sdir = state_dir()
+    let _ = mkdir_all_ok(sdir)
+    let _ = posix_chmod(sdir, 448u32) // 0700
+    let tp = token_path()
+    let existing = (read_text_opt(tp) ?? "").trim()
+    if existing.len() >= 32 {
+        return existing
+    }
+    let rnd = std.sys.Random.bytes(32) catch {
+        std.os.Errno { .. } => std.bytes.of_str("0123456789abcdef0123456789abcdef")
+    }
+    let tok = std.enc.hex_str(rnd.view_of())
+    let _ = write_file_ok(tp, std.bytes.of_str("$tok\n"))
+    let _ = posix_chmod(tp, 384u32) // 0600
+    tok
+}
+
+priv fn load_host_config() -> HostConfig needs { std.sys.Env, std.sys.Fs } {
+    let txt = read_text_opt(config_path()) ?? ""
+    if txt.is_empty() {
+        return HostConfig { ssh_hosts: [DEFAULT_SSH_HOST.clone()], port: DEFAULT_PORT }
+    }
+    let b = std.bytes.of_str(txt)
+    let cur = std.json.Cursor.new(b.view_of())
+    let hosts = parse_str_array(cur, "ssh_hosts")
+    if hosts.is_empty() {
+        let h = cur.str_or("ssh_host", DEFAULT_SSH_HOST) catch { std.json.Bad { .. } => DEFAULT_SSH_HOST.clone() }
+        push_hosts_csv(mut hosts, h)
+    }
+    if hosts.is_empty() {
+        hosts.push(DEFAULT_SSH_HOST.clone())
+    }
+    let p = (cur.u64_or("port", DEFAULT_PORT.to_u64()) catch { std.json.Bad { .. } => DEFAULT_PORT.to_u64() }).to_u16()
+    HostConfig { ssh_hosts: hosts, port: p }
+}
+
+priv fn save_host_config(cfg: HostConfig) needs { std.sys.Env, std.sys.Fs, Posix } {
+    let sdir = state_dir()
+    let _ = mkdir_all_ok(sdir)
+    let joined = std.text.join(cfg.ssh_hosts, ",")
+    let qh = json_quote(joined)
+    let jhs = std.json.encode(cfg.ssh_hosts)
+    let js = "{\"ssh_host\":$qh,\"ssh_hosts\":$jhs,\"port\":${cfg.port}}\n"
+    let cp = config_path()
+    let _ = write_file_ok(cp, std.bytes.of_str(js))
+    let _ = posix_chmod(cp, 384u32)
+}
+
+priv fn get_agy_version() -> str needs { std.sys.Process } {
+    let cmd = std.sys.Command {
+        program: "agy",
+        args: ["--version"],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        timeout_ns: 5000000000,
+    }
+    let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return "unknown" }
+    out.stdout.trim()
+}
+
+priv fn which_prog(prog: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let path_env = std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin"
+    let dirs = path_env.split(":")
+    for i in 0..dirs.len() {
+        let d = dirs[i]
+        if d.is_empty() {
+            continue
+        }
+        let cand = "$d/$prog"
+        if std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false } {
+            return .Some(cand)
+        }
+    }
+    .None
+}
+
+priv fn is_passthrough_args(args: Vec<str>) -> bool {
+    if args.is_empty() {
+        return false
+    }
+    let skip_next = false
+    for i in 0..args.len() {
+        let a = args[i]
+        if skip_next {
+            skip_next = false
+            continue
+        }
+        if a == "-p" || a == "--print" || a == "--prompt" || a == "-i" || a == "--prompt-interactive" {
+            return false
+        }
+        if a == "-h" || a == "--help" || a == "--version" || a == "-V" {
+            return true
+        }
+        if a == "--add-dir" || a == "--agent" || a == "--conversation" || a == "-r" || a == "--resume"
+            || a == "--effort" || a == "--hub-port" || a == "--input-format" || a == "--json-schema"
+            || a == "--log-file" || a == "--mode" || a == "--model" || a == "--output-format"
+            || a == "--print-timeout" || a == "--project" || a == "--settings"
+        {
+            skip_next = true
+            continue
+        }
+        if a.starts_with("-") {
+            continue
+        }
+        return match a {
+            "help" | "models" | "usage" | "agents" | "agent" | "changelog"
+            | "conversations" | "login" | "logout" | "mcp" | "plugin"
+            | "plugins" | "update" | "version" => true,
+            _ => false,
+        }
+    }
+    false
+}
+
+priv fn sanitize_slug(s: str, max_len: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        if out.len() >= max_len {
+            break
+        }
+        let c = s.byte(i)
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8) || c == 46u8 || c == 95u8 || c == 45u8
+        out.push_byte(if ok { c } else { 95u8 })
+    }
+    let res = out.to_str() catch { std.Malformed { .. } => "ws" }
+    if res.is_empty() { "ws" } else { res }
+}
+
+priv fn basename_posix(p: str) -> str {
+    let t = trim_trailing_slash(p)
+    if t == "/" {
+        return "root"
+    }
+    let last_slash: u64 = 0
+    let found = false
+    for i in 0..t.len() {
+        if t.byte(i) == 47u8 {
+            last_slash = i
+            found = true
+        }
+    }
+    if found && last_slash + 1 < t.len() {
+        t[(last_slash + 1)..t.len()].clone()
+    } else {
+        t
+    }
+}
+
+priv fn compute_stable_ws(remote_host: str, remote_cwd: str, ws_root: str) -> str needs { std.sys.Fs } {
+    let shost = sanitize_slug(if remote_host.is_empty() { "jump" } else { remote_host }, 32)
+    let sbase = sanitize_slug(basename_posix(remote_cwd), 40)
+    let h = std.hash.blake3(std.bytes.of_str(remote_cwd).view_of())
+    let hex = std.enc.hex_32(h)
+    let short_hex = hex[0..10].clone()
+    let ws = "$ws_root/$shost/$sbase-$short_hex"
+    let _ = mkdir_all_ok(ws)
+    ws
+}
+
+priv fn cleanup_stale_mounts(rroot: str) needs { std.sys.Fs, std.sys.Process, Posix } {
+    let entries = std.sys.Fs.list(rroot) catch { std.sys.IoError { .. } => return }
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let sdir = "$rroot/${e.name}"
+        let pid_txt = (read_text_opt("$sdir/host.pid") ?? "").trim()
+        let alive = if !pid_txt.is_empty() {
+            let pid_n = std.num.parse_i64(pid_txt) catch {
+                std.Malformed { .. } => -1
+                std.Overflow { .. } => -1
+            }
+            if pid_n > 0 {
+                let r = try { let _ = Posix.kill(pid_n.to_i32(), 0)?; true } catch { std.os.Errno { .. } => false }
+                r
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if alive {
+            continue
+        }
+        let mnt = "$sdir/mnt"
+        if std.sys.Fs.exists(mnt) catch { std.sys.IoError { .. } => false } {
+            unmount_fuse_dir(mnt)
+        }
+        let _ = remove_tree_ok(sdir)
+    }
+}
+
+priv fn sync_token_to_jump(ssh_host: str, port: u16, token: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let rcmd = "umask 077 && mkdir -p ~/.local/state/agy-jump && cat > ~/.local/state/agy-jump/token && chmod 600 ~/.local/state/agy-jump/token && printf '{\"port\":$port}\\n' > ~/.local/state/agy-jump/config.json"
+    let cmd = std.sys.Command {
+        program: "ssh",
+        args: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=8", ssh_host.clone(), rcmd],
+        cwd: "",
+        env: .None,
+        stdout: .Null,
+        stderr: .Capture,
+        timeout_ns: 15000000000,
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => return false
+    }
+    let _ = try { child.write_all(std.bytes.of_str("$token\n").view_of())?; true } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    let out = child.close() catch { std.sys.IoError { .. } => return false }
+    if out.status != (.Code { code: 0u8 }) {
+        host_log("token sync to $ssh_host failed: ${out.stderr.trim()}")
+        return false
+    }
+    true
+}
+
+priv fn parse_str_array(cur: std.json.Cursor, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let fopt = cur.opt_field(key) catch { std.json.Bad { .. } => .None }
+    if fopt is .Some(arr_v) {
+        let arr = arr_v
+        while true {
+            let eopt = arr.next_elem() catch { std.json.Bad { .. } => .None }
+            let .Some(el) = eopt else { break }
+            let sopt: Option<str> = try { .Some(el.as_str()?) } catch { std.json.Bad { .. } => .None }
+            if sopt is .Some(s) {
+                out.push(s)
+            }
+        }
+    }
+    out
+}
+
+priv fn push_unique(mut dst: Vec<str>, items: Vec<str>) {
+    for i in 0..items.len() {
+        let s = items[i]
+        if !dst.contains(s) {
+            dst.push(s.clone())
+        }
+    }
+}
+
+priv struct SessionSettingsInput {
+    pub local_json: str,
+    pub user_json: str,
+    pub stable_ws: str,
+    pub mnt_ws: str,
+    pub mnt_fs: str,
+    pub has_mode_flag: bool,
+}
+
+priv struct HostDaemonCtx {
+    pub expected_token: str,
+    pub host_name: str,
+    pub local_home: str,
+    pub local_ws_root: str,
+    pub local_runtime_root: str,
+    pub local_hook_bin: str,
+    pub local_exec_bin: str,
+    pub base_env: Vec<str>,
+}
+
+priv fn merge_session_settings(inp: SessionSettingsInput) -> (str, str) {
+    // Returns (merged_settings_json, merged_permissions_json)
+    let trusted: Vec<str> = []
+    let p_allow: Vec<str> = []
+    let p_ask: Vec<str> = []
+    let p_deny: Vec<str> = []
+
+    let srcs: Vec<str> = [inp.local_json.clone(), inp.user_json.clone()]
+    for si in 0..srcs.len() {
+        let s = srcs[si]
+        if s.is_empty() {
+            continue
+        }
+        let sb = std.bytes.of_str(s)
+        let cur = std.json.Cursor.new(sb.view_of())
+        push_unique(mut trusted, parse_str_array(cur, "trustedWorkspaces"))
+        if (cur.opt_field("permissions") catch { std.json.Bad { .. } => .None }) is .Some(pcur) {
+            push_unique(mut p_allow, parse_str_array(pcur, "allow"))
+            push_unique(mut p_ask, parse_str_array(pcur, "ask"))
+            push_unique(mut p_deny, parse_str_array(pcur, "deny"))
+        }
+    }
+    push_unique(mut trusted, [inp.stable_ws.clone(), inp.mnt_ws.clone(), inp.mnt_fs.clone()])
+
+    let perms_obj = PermRules { allow: p_allow, ask: p_ask, deny: p_deny }
+    let perms_json = std.json.encode(perms_obj)
+
+    // Rebuild merged settings JSON preserving all user_json keys
+    let out = std.bytes.Bytes.new()
+    out.push_byte(123u8)
+    let has_prev = false
+    let has_agent_mode = false
+    if !inp.user_json.is_empty() {
+        let ub = std.bytes.of_str(inp.user_json)
+        let cur = std.json.Cursor.new(ub.view_of())
+        let is_obj = match (cur.kind() catch { std.json.Bad { .. } => std.json.Kind.Null }) {
+            .Object => true,
+            _ => false,
+        }
+        if is_obj {
+            while true {
+                let fopt = cur.next_field() catch { std.json.Bad { .. } => .None }
+                let .Some(f) = fopt else { break }
+                let fkey = std.text.from_utf8_slice(f.key_raw) catch { std.Malformed { .. } => continue }
+                if fkey == "enableTerminalSandbox" || fkey == "trustedWorkspaces" {
+                    continue
+                }
+                if fkey == "agentMode" {
+                    has_agent_mode = true
+                }
+                let raw_v = f.value.raw() catch { std.json.Bad { .. } => continue }
+                if has_prev {
+                    out.push_byte(44u8)
+                }
+                std.json.push_str(mut out, fkey)
+                out.push_byte(58u8)
+                out.push_bytes(raw_v)
+                has_prev = true
+            }
+        }
+    }
+    if has_prev {
+        out.push_byte(44u8)
+    }
+    out.push_str("\"enableTerminalSandbox\":false")
+    if !inp.has_mode_flag && !has_agent_mode {
+        out.push_str(",\"agentMode\":\"\"")
+    }
+    out.push_str(",\"trustedWorkspaces\":")
+    out.push_str(std.json.encode(trusted))
+    out.push_byte(125u8)
+    let merged_s = out.to_str() catch { std.Malformed { .. } => "{\"enableTerminalSandbox\":false}" }
+    (merged_s, perms_json)
+}
+
+priv fn resolve_remote_path(p: str, remote_cwd: str, remote_home: str) -> str {
+    if p == "~" {
+        return remote_home.clone()
+    }
+    if p.starts_with("~/") {
+        let rh = trim_trailing_slash(remote_home)
+        let tail = p[1..p.len()].clone()
+        return "$rh$tail"
+    }
+    if p.starts_with("/") {
+        return p.clone()
+    }
+    let rc = trim_trailing_slash(remote_cwd)
+    if rc == "/" { "/$p" } else { "$rc/$p" }
+}
+
+priv fn map_remote_arg(p: str, pctx: PathMapCtx) -> str {
+    let rp = resolve_remote_path(p, pctx.remote_cwd, pctx.remote_home)
+    let norm_rcwd = trim_trailing_slash(pctx.remote_cwd)
+    if norm_rcwd != "/" {
+        if rp == norm_rcwd {
+            return pctx.stable_ws.clone()
+        }
+        if rp.starts_with("$norm_rcwd/") {
+            let suf = rp[norm_rcwd.len()..rp.len()].clone()
+            return "${pctx.stable_ws}$suf"
+        }
+    }
+    "${pctx.mnt_fs}$rp"
+}
+
+priv fn serve_one_exec_proxy(
+    move cfd: std.os.Fd,
+    conn_fd: i32,
+    write_lock: std.sync.Mutex<bool>,
+    exec_tbl: std.sync.Mutex<ExecTable>,
+    closed: std.sync.Atomic<bool>,
+) needs { std.sys.Net, Posix } {
+    let raw_ef = std.os.Fd.borrow(cfd).raw_fd()
+    defer {
+        std.sys.Net.close_quiet(move cfd)
+    }
+    let first_e = recv_frame_fd(raw_ef)
+    if first_e is .Some(eframe) && eframe.msg_type == MSG_EXEC_START {
+        let eid = exec_tbl.with { mut t =>
+            let id = t.next_id
+            t.next_id += 1
+            t.fds.insert(id, raw_ef)
+            id
+        }
+        let _ = write_lock.with { _ =>
+            send_frame_fd(conn_fd, MSG_EXEC_START, eid, eframe.payload.view_of())
+        }
+        while !closed.load(.Acquire) {
+            let nxt = recv_frame_fd(raw_ef)
+            let .Some(nf) = nxt else {
+                let still_open = exec_tbl.with { mut t => t.fds.remove(eid) }.is_some()
+                if still_open {
+                    let _ = write_lock.with { _ =>
+                        send_str_frame_fd(conn_fd, MSG_EXEC_SIGNAL, eid, "{\"sig\":15}")
+                    }
+                }
+                break
+            }
+            if nf.msg_type == MSG_EXEC_STDIN || nf.msg_type == MSG_EXEC_STDIN_EOF || nf.msg_type == MSG_EXEC_SIGNAL {
+                let _ = write_lock.with { _ =>
+                    send_frame_fd(conn_fd, nf.msg_type, eid, nf.payload.view_of())
+                }
+            }
+        }
+        let _ = exec_tbl.with { mut t => t.fds.remove(eid) }
+    }
+}
+
+priv fn handle_session(
+    move conn: std.os.Fd,
+    dctx: HostDaemonCtx,
+    active_sessions: std.sync.Atomic<u64>,
+) needs {
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    std.os.Libc,
+    pty.PtySys,
+    Posix,
+} {
+    let _ = active_sessions.fetch_add(1u64, .AcqRel)
+    defer {
+        let _ = active_sessions.fetch_sub(1u64, .AcqRel)
+    }
+
+    let conn_fd = std.os.Fd.borrow(conn).raw_fd()
+    defer {
+        let _ = Posix.shutdown(conn_fd, SHUT_RDWR) catch { std.os.Errno { .. } => 0 }
+        std.sys.Net.close_quiet(move conn)
+    }
+
+    // Handshake: expect MSG_HELLO_REQ within 10s
+    if posix_poll_readable(conn_fd, 10000) <= 0 {
+        return
+    }
+    let first_opt = recv_frame_fd(conn_fd)
+    let .Some(first) = first_opt else { return }
+    if first.msg_type != MSG_HELLO_REQ {
+        return
+    }
+    let hcur = std.json.Cursor.new(first.payload.view_of())
+    let tok = json_str_or(hcur, "token", "")
+    if !ct_eq_str(tok, dctx.expected_token) {
+        let _ = send_str_frame_fd(conn_fd, MSG_HELLO_ERR, 0, "{\"error\":\"Authentication failed (token mismatch)\"}")
+        return
+    }
+    let ver = hcur.u64_or("version", 0) catch { std.json.Bad { .. } => 0 }
+    if ver != PROTOCOL_VERSION {
+        let _ = send_str_frame_fd(conn_fd, MSG_HELLO_ERR, 0, "{\"error\":\"Protocol version mismatch\"}")
+        return
+    }
+
+    let cli_args = parse_str_array(hcur, "args")
+    let remote_cwd = hcur.str_or("cwd", "/") catch { std.json.Bad { .. } => "/" }
+    let remote_home = hcur.str_or("home", "/") catch { std.json.Bad { .. } => "/" }
+    let remote_user = hcur.str_or("user", "user") catch { std.json.Bad { .. } => "user" }
+    let remote_host = hcur.str_or("hostname", "jump") catch { std.json.Bad { .. } => "jump" }
+    let remote_os = hcur.str_or("os", "Linux") catch { std.json.Bad { .. } => "Linux" }
+    let is_tty = hcur.bool_or("is_tty", false) catch { std.json.Bad { .. } => false }
+    let rows = (hcur.u64_or("rows", 24) catch { std.json.Bad { .. } => 24 }).to_u16()
+    let cols = (hcur.u64_or("cols", 80) catch { std.json.Bad { .. } => 80 }).to_u16()
+    let eff_rows: u16 = if rows == 0u16 { 24u16 } else { rows }
+    let eff_cols: u16 = if cols == 0u16 { 80u16 } else { cols }
+
+    // Collect forwarded terminal env vars
+    let term_env: Vec<(str, str)> = []
+    if (hcur.opt_field("env") catch { std.json.Bad { .. } => .None }) is .Some(ecur) {
+        let env_keys: Vec<str> = ["TERM", "COLORTERM", "LANG", "LC_ALL", "LC_CTYPE", "NO_COLOR", "FORCE_COLOR"]
+        for i in 0..env_keys.len() {
+            let ek = env_keys[i]
+            if (ecur.opt_str(ek) catch { std.json.Bad { .. } => .None }) is .Some(ev) {
+                term_env.push((ek.clone(), ev))
+            }
+        }
+    }
+
+    let sid_num = std.sync.next_unique_id()
+    let sid = "s${std.sys.Process.pid()}-$sid_num"
+    let agy_ver = get_agy_version()
+    let qsid = json_quote(sid)
+    let qhost = json_quote(dctx.host_name)
+    let qver = json_quote(agy_ver)
+    let _ = send_str_frame_fd(conn_fd, MSG_HELLO_OK, 0, "{\"session_id\":$qsid,\"host\":$qhost,\"agy_version\":$qver}")
+    host_log("session $sid started from $remote_user@$remote_host:$remote_cwd")
+
+    // Meta-commands (+doctor, +status, +version)
+    if !cli_args.is_empty() && cli_args[0].starts_with("+") {
+        let mcmd = cli_args[0]
+        let rc: u8 = if mcmd == "+version" || mcmd == "+v" {
+            let line = "agy-jump bridge (Blood v0.2.0, protocol v$PROTOCOL_VERSION) -> host ${dctx.host_name}, agy $agy_ver\n"
+            let _ = send_str_frame_fd(conn_fd, MSG_STDOUT_DATA, 0, line)
+            0u8
+        } else if mcmd == "+status" || mcmd == "+doctor" {
+            let auth_cmd = std.sys.Command {
+                program: "agy",
+                args: ["login", "--status"],
+                cwd: "",
+                env: .None,
+                stdout: .Capture,
+                stderr: .MergeStdout,
+                timeout_ns: 5000000000,
+            }
+            let auth_res: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(auth_cmd)?) } catch { std.sys.IoError { .. } => .None }
+            let auth_str = match auth_res {
+                .Some(o) => o.stdout.trim(),
+                .None => "error checking auth",
+            }
+            let act = active_sessions.load(.Acquire)
+            let rep = "agy-jump bridge: CONNECTED (pure Blood)\n"
+            rep.push("  Local host (API/CLI): ${dctx.host_name}\n")
+            rep.push("  Remote client (files): $remote_user@$remote_host ($remote_os)\n")
+            rep.push("  Remote CWD: $remote_cwd\n")
+            rep.push("  agy CLI: /usr/bin/agy ($agy_ver)\n")
+            rep.push("  FUSE: in-process pure-Blood /dev/fuse\n")
+            rep.push("  Active sessions: $act\n")
+            rep.push("  agy auth: $auth_str\n")
+            let _ = send_str_frame_fd(conn_fd, MSG_STDOUT_DATA, 0, rep)
+            0u8
+        } else {
+            let _ = send_str_frame_fd(conn_fd, MSG_STDERR_DATA, 0, "Unknown bridge command: $mcmd\n")
+            2u8
+        }
+        let _ = send_str_frame_fd(conn_fd, MSG_EXIT, 0, "{\"code\":$rc}")
+        return
+    }
+
+    // Shared session state
+    let write_lock = std.sync.Mutex.new(true)
+    let closed = std.sync.Atomic.new(false)
+    let fs_rpc = std.sync.Mutex.new(FsRpcTable { next_id: 1u32, replies: Map.new() })
+    let fs_wake = std.sync.WaitFlag.new()
+    let ftbl = std.sync.Mutex.new(fuse_table_new())
+    let exec_tbl = std.sync.Mutex.new(ExecTable { next_id: 1u32, fds: Map.new() })
+
+    // Channels for forwarding stdin/resize/signals from reader loop -> child I/O task
+    let stdin_ch = std.sync.Channel.new<std.bytes.Bytes>(64)
+    let ctrl_ch = std.sync.Channel.new<str>(32)
+
+    let passthrough = is_passthrough_args(cli_args)
+
+    // Runtime paths (for non-passthrough sessions)
+    let sdir = "${dctx.local_runtime_root}/$sid"
+    let mnt_dir = "$sdir/mnt"
+    let mnt_ws = "$mnt_dir/ws"
+    let mnt_fs = "$mnt_dir/fs"
+    let exec_sock_path = "$sdir/exec.sock"
+    let stable_ws = if passthrough { dctx.local_home.clone() } else { compute_stable_ws(remote_host, remote_cwd, dctx.local_ws_root) }
+
+    let fuse_fd: i32 = -1
+
+    if !passthrough {
+        let _ = mkdir_all_ok(mnt_dir)
+        let _ = posix_chmod(sdir, 448u32)
+        let _ = write_file_ok("$sdir/host.pid", std.bytes.of_str("${std.sys.Process.pid()}\n"))
+
+        match mount_fuse_dev(mnt_dir, dctx.base_env) {
+            .Ok(fd) => { fuse_fd = fd }
+            .Err(em) => {
+                let _ = send_str_frame_fd(conn_fd, MSG_STDERR_DATA, 0, "agy-jump-host FUSE error: $em\n")
+                let _ = send_str_frame_fd(conn_fd, MSG_EXIT, 0, "{\"code\":1}")
+                let _ = remove_tree_ok(sdir)
+                let _ = std.sync.Mutex.into_inner(move write_lock)
+                let _ = std.sync.Mutex.into_inner(move fs_rpc)
+                std.sync.WaitFlag.close(move fs_wake)
+                let _ = std.sync.Mutex.into_inner(move ftbl)
+                let _ = std.sync.Mutex.into_inner(move exec_tbl)
+                std.sync.Channel.release(move stdin_ch)
+                std.sync.Channel.release(move ctrl_ch)
+                return
+            }
+        }
+    }
+
+    let exec_srv_opt: Option<std.os.Fd> = if !passthrough {
+        try {
+            let s = std.sys.Unix.listen_with_mode(exec_sock_path, 32, 384u32)?
+            .Some(s)
+        } catch {
+            std.sys.IoError { .. } => .None
+        }
+    } else {
+        .None
+    }
+
+    let fuse_ctx = FuseSessionCtx {
+        conn_fd: conn_fd,
+        remote_cwd: remote_cwd.clone(),
+        stable_ws: stable_ws.clone(),
+        mnt_fs: mnt_fs.clone(),
+        hook_bin: dctx.local_hook_bin.clone(),
+        local_uid: Posix.getuid(),
+        local_gid: Posix.getgid(),
+    }
+
+    let exec_conn_ch = std.sync.Channel.new<std.os.Fd>(16)
+
+    let final_rc = std.sync.Atomic.new(0u64)
+
+    scope {
+        // Task 1: Reader loop from jump client (dispatches FS_RESP, EXEC_*, STDIN, RESIZE, SIGNAL)
+        let t_reader = fork {
+            while !closed.load(.Acquire) {
+                let fopt = recv_frame_fd(conn_fd)
+                let .Some(frame) = fopt else { break }
+                if frame.msg_type == MSG_FS_RESP {
+                    if unpack_blob_msg(frame.payload.view_of()) is .Some(parts) {
+                        fs_rpc.with { mut t => t.replies.insert(frame.stream_id, move parts) }
+                        fs_wake.notify_all()
+                    }
+                } else if frame.msg_type == MSG_EXEC_STDOUT || frame.msg_type == MSG_EXEC_STDERR || frame.msg_type == MSG_EXEC_EXIT {
+                    if frame.msg_type == MSG_EXEC_EXIT {
+                        ftbl.with { mut t => fuse_table_invalidate(mut t) }
+                    }
+                    let efd_opt = exec_tbl.with { t => t.fds.lookup(frame.stream_id) }
+                    if efd_opt is .Some(efd) {
+                        let _ = send_frame_fd(efd, frame.msg_type, 0, frame.payload.view_of())
+                        if frame.msg_type == MSG_EXEC_EXIT {
+                            let _ = exec_tbl.with { mut t => t.fds.remove(frame.stream_id) }
+                        }
+                    }
+                } else if frame.msg_type == MSG_STDIN_DATA {
+                    let _ = stdin_ch.send(move frame.payload)
+                } else if frame.msg_type == MSG_STDIN_EOF {
+                    std.sync.Channel.close(stdin_ch)
+                } else if frame.msg_type == MSG_RESIZE {
+                    let s = utf8_opt(frame.payload.view_of()) ?? ""
+                    let _ = ctrl_ch.send("R:$s")
+                } else if frame.msg_type == MSG_SIGNAL {
+                    let s = utf8_opt(frame.payload.view_of()) ?? ""
+                    let _ = ctrl_ch.send("S:$s")
+                } else if frame.msg_type == MSG_PING {
+                    let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_PONG, 0, []) }
+                }
+            }
+            closed.store(true, .Release)
+            fs_wake.notify_all()
+            std.sync.Channel.close(stdin_ch)
+            std.sync.Channel.close(ctrl_ch)
+            exec_tbl.with { t =>
+                let ks = t.fds.keys_view()
+                for i in 0..ks.len() {
+                    if t.fds.lookup(ks[i]) is .Some(fd) {
+                        let _ = Posix.shutdown(fd, SHUT_RDWR) catch { std.os.Errno { .. } => 0 }
+                    }
+                }
+            }
+        }
+
+        // Task 2 & 3: In-process pure-Blood `/dev/fuse` worker threads (2 parallel workers)
+        let t_fuse1 = fork {
+            if fuse_fd >= 0 {
+                fuse_worker_loop(fuse_fd, fuse_ctx, write_lock, fs_rpc, fs_wake, closed, ftbl)
+            }
+        }
+        let t_fuse2 = fork {
+            if fuse_fd >= 0 {
+                fuse_worker_loop(fuse_fd, fuse_ctx, write_lock, fs_rpc, fs_wake, closed, ftbl)
+            }
+        }
+
+        // Task 4: exec.sock accept loop + 4 exec proxy worker tasks
+        let exec_srv_raw: i32 = if exec_srv_opt is .Some(s) { std.os.Fd.borrow(s).raw_fd() } else { -1 }
+        let t_exec_w1 = fork {
+            while true {
+                let cfd = exec_conn_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                serve_one_exec_proxy(move cfd, conn_fd, write_lock, exec_tbl, closed)
+            }
+        }
+        let t_exec_w2 = fork {
+            while true {
+                let cfd = exec_conn_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                serve_one_exec_proxy(move cfd, conn_fd, write_lock, exec_tbl, closed)
+            }
+        }
+        let t_exec_w3 = fork {
+            while true {
+                let cfd = exec_conn_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                serve_one_exec_proxy(move cfd, conn_fd, write_lock, exec_tbl, closed)
+            }
+        }
+        let t_exec_w4 = fork {
+            while true {
+                let cfd = exec_conn_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                serve_one_exec_proxy(move cfd, conn_fd, write_lock, exec_tbl, closed)
+            }
+        }
+        let t_exec = fork {
+            if exec_srv_opt is .Some(srv) {
+                while !closed.load(.Acquire) {
+                    if posix_poll_readable(exec_srv_raw, 150) <= 0 {
+                        continue
+                    }
+                    let c_opt: Option<std.os.Fd> = try { .Some(std.sys.Unix.accept(srv)?) } catch { std.sys.IoError { .. } => .None }
+                    match move c_opt {
+                        .Some(cfd) => {
+                            match exec_conn_ch.send(move cfd) {
+                                .Ok(_) => (),
+                                .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                                .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                            }
+                        }
+                        .None => (),
+                    }
+                }
+            }
+            std.sync.Channel.close(exec_conn_ch)
+        }
+
+        // Build child program + args + env
+        let prog = if passthrough { "agy" } else { "bwrap" }
+        let child_args: Vec<str> = []
+        let extra_env: Vec<(str, str)> = []
+        for i in 0..term_env.len() {
+            extra_env.push((term_env[i].0.clone(), term_env[i].1.clone()))
+        }
+
+        if passthrough {
+            for i in 0..cli_args.len() {
+                child_args.push(cli_args[i].clone())
+            }
+        } else {
+            // Translate user args (--add-dir, --json-schema, --settings)
+            let pctx = PathMapCtx {
+                remote_cwd: remote_cwd.clone(),
+                remote_home: remote_home.clone(),
+                stable_ws: stable_ws.clone(),
+                mnt_fs: mnt_fs.clone(),
+                artifact_dir: "",
+                local_home: dctx.local_home.clone(),
+            }
+            let translated: Vec<str> = []
+            let user_settings_json = ""
+            let has_server_flag = false
+            let has_mode_flag = false
+            let ai: u64 = 0
+            while ai < cli_args.len() {
+                let a = cli_args[ai]
+                if a == "--no-server" || a == "--server" || a == "--hub" {
+                    has_server_flag = true
+                    translated.push(a.clone())
+                    ai += 1
+                    continue
+                }
+                if a == "--mode" || a.starts_with("--mode=") {
+                    has_mode_flag = true
+                }
+                if a == "--add-dir" && ai + 1 < cli_args.len() {
+                    translated.push("--add-dir")
+                    translated.push(map_remote_arg(cli_args[ai + 1], pctx))
+                    ai += 2
+                    continue
+                }
+                if a.starts_with("--add-dir=") {
+                    let v = a[10..a.len()].clone()
+                    let mv = map_remote_arg(v, pctx)
+                    translated.push("--add-dir=$mv")
+                    ai += 1
+                    continue
+                }
+                if a == "--json-schema" && ai + 1 < cli_args.len() {
+                    let v = cli_args[ai + 1]
+                    let mv = if v.trim().starts_with("{") { v.clone() } else { map_remote_arg(v, pctx) }
+                    translated.push("--json-schema")
+                    translated.push(mv)
+                    ai += 2
+                    continue
+                }
+                if a == "--settings" && ai + 1 < cli_args.len() {
+                    let raw_s = cli_args[ai + 1]
+                    if raw_s.trim().starts_with("{") {
+                        user_settings_json = raw_s.clone()
+                    } else {
+                        let rp = resolve_remote_path(raw_s, remote_cwd, remote_home)
+                        let qp = json_quote(rp)
+                        if session_fs_rpc(fuse_ctx, write_lock, fs_rpc, fs_wake, closed, "{\"op\":\"read\",\"path\":$qp,\"offset\":0,\"size\":1048576}", []) is .Ok(r) {
+                            if parse_errno_resp(r.meta_json) == 0 {
+                                user_settings_json = utf8_opt(r.data.view_of()) ?? ""
+                            }
+                        }
+                    }
+                    ai += 2
+                    continue
+                }
+                if a.starts_with("--settings=") {
+                    let raw_s = a[11..a.len()].clone()
+                    if raw_s.trim().starts_with("{") {
+                        user_settings_json = raw_s
+                    }
+                    ai += 1
+                    continue
+                }
+                translated.push(a.clone())
+                ai += 1
+            }
+
+            let local_settings_json = read_text_opt("${dctx.local_home}/.gemini/antigravity-cli/settings.json") ?? ""
+            let (merged_settings, merged_perms) = merge_session_settings(SessionSettingsInput {
+                local_json: local_settings_json,
+                user_json: user_settings_json,
+                stable_ws: stable_ws.clone(),
+                mnt_ws: mnt_ws.clone(),
+                mnt_fs: mnt_fs.clone(),
+                has_mode_flag: has_mode_flag,
+            })
+
+            child_args.push("--dev-bind")
+            child_args.push("/")
+            child_args.push("/")
+            child_args.push("--bind")
+            child_args.push(mnt_ws.clone())
+            child_args.push(stable_ws.clone())
+            child_args.push("--chdir")
+            child_args.push(stable_ws.clone())
+            child_args.push("--")
+            child_args.push("agy")
+            if !has_server_flag {
+                child_args.push("--no-server")
+            }
+            child_args.push("--settings")
+            child_args.push(merged_settings)
+            for i in 0..translated.len() {
+                child_args.push(translated[i].clone())
+            }
+
+            extra_env.push(("AGY_JUMP_SESSION", sid.clone()))
+            extra_env.push(("AGY_JUMP_HOST", remote_host.clone()))
+            extra_env.push(("AGY_JUMP_USER", remote_user.clone()))
+            extra_env.push(("AGY_JUMP_REMOTE_CWD", remote_cwd.clone()))
+            extra_env.push(("AGY_JUMP_REMOTE_HOME", remote_home.clone()))
+            extra_env.push(("AGY_JUMP_REMOTE_OS", remote_os.clone()))
+            extra_env.push(("AGY_JUMP_STABLE_WS", stable_ws.clone()))
+            extra_env.push(("AGY_JUMP_MNT_FS", mnt_fs.clone()))
+            extra_env.push(("AGY_JUMP_EXEC_SOCK", exec_sock_path.clone()))
+            extra_env.push(("AGY_JUMP_EXEC_BIN", dctx.local_exec_bin.clone()))
+            extra_env.push(("AGY_JUMP_PERMISSIONS_JSON", merged_perms))
+        }
+
+        // Run child in PTY (interactive) or pipes (headless / piped)
+        if is_tty {
+            let pty_opts = pty.SpawnOptions {
+                cwd: if passthrough { dctx.local_home.clone() } else { "" },
+                env: pty.EnvPolicy.Overlay { set: extra_env, unset: [] },
+                size: pty.WinSize.new(eff_rows, eff_cols),
+            }
+            let pty_res: Option<pty.Pty> = try {
+                .Some(pty.Pty.spawn(prog, child_args.view_of(), pty_opts)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match move pty_res {
+                .Some(p) => {
+                    let pty_done = std.sync.Atomic.new(false)
+                    let pty_fd = match p.wait_handle().as_raw_fd() {
+                        .Some(fd) => fd,
+                        .None => -1,
+                    }
+                    scope {
+                        // Pump PTY output -> jump stdout using raw pty_fd so `p` stays available for write/resize/wait
+                        let t_pout = fork {
+                            let buf = std.bytes.Bytes.zeroed(16384)
+                            while pty_fd >= 0 {
+                                let n = try { std.os.Libc.read(pty_fd, mut buf.slice_mut(0, 16384))? } catch {
+                                    std.os.Errno { code } => {
+                                        if code == std.os.EINTR { continue }
+                                        break
+                                    }
+                                }
+                                if n <= 0 {
+                                    break
+                                }
+                                let _ = write_lock.with { _ =>
+                                    send_frame_fd(conn_fd, MSG_STDOUT_DATA, 0, buf.view_range(0, n.to_u64()))
+                                }
+                            }
+                            pty_done.store(true, .Release)
+                        }
+
+                        // Pump stdin + resize/signals into PTY
+                        while !pty_done.load(.Acquire) && !closed.load(.Acquire) {
+                            // Drain control messages (resize / signal)
+                            while true {
+                                match ctrl_ch.try_recv() {
+                                    .Ok(msg) => {
+                                        if msg.starts_with("R:") {
+                                            let js = msg[2..msg.len()].clone()
+                                            let c = std.json.Cursor.new(std.bytes.of_str(js).view_of())
+                                            let nr = (c.u64_or("rows", 24) catch { std.json.Bad { .. } => 24 }).to_u16()
+                                            let nc = (c.u64_or("cols", 80) catch { std.json.Bad { .. } => 80 }).to_u16()
+                                            if nr > 0u16 && nc > 0u16 {
+                                                let _ = try { p.resize(pty.WinSize.new(nr, nc))?; true } catch { std.sys.IoError { .. } => false }
+                                            }
+                                        } else if msg.starts_with("S:") {
+                                            let _ = try { p.signal(.Interrupt)?; true } catch { std.sys.IoError { .. } => false }
+                                        }
+                                    }
+                                    .Err(_) => break,
+                                }
+                            }
+                            // Wait briefly for stdin bytes
+                            match stdin_ch.recv_timeout(40000000u64) {
+                                .Ok(data) => {
+                                    if !data.is_empty() {
+                                        let _ = p.write_all(data.view_of()) catch { std.sys.IoError { .. } => break }
+                                    }
+                                }
+                                .Err(.Timeout) => (),
+                                .Err(.Closed) => break,
+                            }
+                            if p.try_wait() is .Some(_) {
+                                break
+                            }
+                        }
+
+                        if closed.load(.Acquire) {
+                            let _ = try { p.signal(.Hangup)?; true } catch { std.sys.IoError { .. } => false }
+                        }
+                        std.tasks.Task.join_ok(move t_pout)
+                    }
+                    let st = pty.Pty.close(move p)
+                    let code: u64 = match st.code() {
+                        .Some(c) => (c & 255u32).to_u64(),
+                        .None => 0u64,
+                    }
+                    final_rc.store(code, .Release)
+                }
+                .None => {
+                    let _ = write_lock.with { _ =>
+                        send_str_frame_fd(conn_fd, MSG_STDERR_DATA, 0, "agy-jump-host: failed to spawn PTY for $prog\n")
+                    }
+                    final_rc.store(1u64, .Release)
+                }
+            }
+        } else {
+            // Non-TTY piped execution (preserves separate stdout/stderr + stdin EOF)
+            let merged_env: Vec<str> = []
+            for i in 0..dctx.base_env.len() {
+                let entry = dctx.base_env[i]
+                let skip = for j in 0..extra_env.len() {
+                    if entry.starts_with("${extra_env[j].0}=") {
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !skip {
+                    merged_env.push(entry.clone())
+                }
+            }
+            for j in 0..extra_env.len() {
+                merged_env.push("${extra_env[j].0}=${extra_env[j].1}")
+            }
+
+            let cmd = std.sys.Command {
+                program: prog.clone(),
+                args: child_args,
+                cwd: if passthrough { dctx.local_home.clone() } else { "" },
+                env: .Some(move merged_env),
+                stdout: .Capture,
+                stderr: .Capture,
+                timeout_ns: 0,
+            }
+            let opts = std.sys.SpawnOptions {
+                stdin: .Pipe,
+                stdout: .Capture,
+                stderr: .Capture,
+                own_group: true,
+                reset_sigpipe: true,
+            }
+            let child_opt: Option<std.sys.IoChild> = try {
+                .Some(std.sys.spawn_io(cmd, opts)?)
+            } catch {
+                std.sys.IoError { .. } => .None
+            }
+            match move child_opt {
+                .Some(child) => {
+                    let cpid = child.pid().to_i32()
+                    let out_buf = std.bytes.Bytes.new()
+                    let err_buf = std.bytes.Bytes.new()
+                    let stdin_open = true
+                    while true {
+                        // Forward pending stdin chunks
+                        if stdin_open {
+                            while true {
+                                match stdin_ch.try_recv() {
+                                    .Ok(data) => {
+                                        if !data.is_empty() {
+                                            let _ = child.write_all(data.view_of()) catch {
+                                                std.sys.IoError { .. } => { stdin_open = false }
+                                            }
+                                        }
+                                    }
+                                    .Err(.Empty) => break,
+                                    .Err(.Closed) => {
+                                        child.close_stdin()
+                                        stdin_open = false
+                                        break
+                                    }
+                                }
+                            }
+                        }
+                        // Forward signals
+                        while true {
+                            match ctrl_ch.try_recv() {
+                                .Ok(msg) => {
+                                    if msg.starts_with("S:") && cpid > 0 {
+                                        let _ = Posix.kill(0 - cpid, SIGINT_NUM) catch { std.os.Errno { .. } => 0 }
+                                    }
+                                }
+                                .Err(_) => break,
+                            }
+                        }
+                        if closed.load(.Acquire) && cpid > 0 {
+                            let _ = Posix.kill(0 - cpid, SIGTERM_NUM) catch { std.os.Errno { .. } => 0 }
+                            break
+                        }
+
+                        out_buf.clear()
+                        let n1 = child.read_stdout_within(mut out_buf, 15000000u64) catch { std.sys.IoError { .. } => 0u64 }
+                        if n1 > 0 {
+                            let _ = write_lock.with { _ =>
+                                send_frame_fd(conn_fd, MSG_STDOUT_DATA, 0, out_buf.view_of())
+                            }
+                        }
+                        err_buf.clear()
+                        let n2 = child.read_stderr_within(mut err_buf, 5000000u64) catch { std.sys.IoError { .. } => 0u64 }
+                        if n2 > 0 {
+                            let _ = write_lock.with { _ =>
+                                send_frame_fd(conn_fd, MSG_STDERR_DATA, 0, err_buf.view_of())
+                            }
+                        }
+
+                        if (child.try_wait() catch { std.sys.IoError { .. } => .None }) is .Some(_) {
+                            // Drain remaining stdout/stderr
+                            while true {
+                                out_buf.clear()
+                                let r1 = child.read_stdout_some(mut out_buf) catch { std.sys.IoError { .. } => 0u64 }
+                                if r1 == 0 { break }
+                                let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_STDOUT_DATA, 0, out_buf.view_of()) }
+                            }
+                            while true {
+                                err_buf.clear()
+                                let r2 = child.read_stderr_some(mut err_buf) catch { std.sys.IoError { .. } => 0u64 }
+                                if r2 == 0 { break }
+                                let _ = write_lock.with { _ => send_frame_fd(conn_fd, MSG_STDERR_DATA, 0, err_buf.view_of()) }
+                            }
+                            break
+                        }
+                    }
+                    let ex = child.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Code { code: 1u8 } }
+                    let rc: u64 = match ex {
+                        .Code { code } => code.to_u64(),
+                        .Signal { number } => (128u64 + number.to_u64()) & 255u64,
+                        .Unknown => 1u64,
+                    }
+                    final_rc.store(rc, .Release)
+                }
+                .None => {
+                    let _ = write_lock.with { _ =>
+                        send_str_frame_fd(conn_fd, MSG_STDERR_DATA, 0, "agy-jump-host: failed to spawn $prog\n")
+                    }
+                    final_rc.store(1u64, .Release)
+                }
+            }
+        }
+
+        // Send EXIT before shutting down the connection
+        let rc_out = final_rc.load(.Acquire)
+        let _ = write_lock.with { _ =>
+            send_str_frame_fd(conn_fd, MSG_EXIT, 0, "{\"code\":$rc_out}")
+        }
+        host_log("session $sid exited with code $rc_out")
+
+        // Signal background tasks to stop cleanly
+        closed.store(true, .Release)
+        fs_wake.notify_all()
+        std.sync.Channel.close(stdin_ch)
+        std.sync.Channel.close(ctrl_ch)
+        std.sync.Channel.close(exec_conn_ch)
+        let _ = Posix.shutdown(conn_fd, SHUT_RDWR) catch { std.os.Errno { .. } => 0 }
+
+        if fuse_fd >= 0 {
+            unmount_fuse_dir(mnt_dir)
+        }
+
+        std.tasks.Task.join_ok(move t_fuse1)
+        std.tasks.Task.join_ok(move t_fuse2)
+        if fuse_fd >= 0 {
+            let _ = Posix.close_raw(fuse_fd)
+        }
+        std.tasks.Task.join_ok(move t_exec)
+        std.tasks.Task.join_ok(move t_exec_w1)
+        std.tasks.Task.join_ok(move t_exec_w2)
+        std.tasks.Task.join_ok(move t_exec_w3)
+        std.tasks.Task.join_ok(move t_exec_w4)
+        std.tasks.Task.join_ok(move t_reader)
+    }
+
+    match move exec_srv_opt {
+        .Some(s) => std.sys.Net.close_quiet(move s),
+        .None => (),
+    }
+    if !passthrough {
+        let _ = remove_tree_ok(sdir)
+    }
+    let _ = std.sync.Mutex.into_inner(move write_lock)
+    let _ = std.sync.Mutex.into_inner(move fs_rpc)
+    std.sync.WaitFlag.close(move fs_wake)
+    let _ = std.sync.Mutex.into_inner(move ftbl)
+    let _ = std.sync.Mutex.into_inner(move exec_tbl)
+    std.sync.Channel.release(move stdin_ch)
+    std.sync.Channel.release(move ctrl_ch)
+    std.sync.Channel.close_drain(move exec_conn_ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+}
+
+priv fn run_tunnel_supervisor(
+    ssh_host: str,
+    port: u16,
+    token: str,
+    stop: std.sync.Atomic<bool>,
+) needs { std.sys.Process, std.sys.Stdio, Posix } {
+    let backoff_ms: u64 = 1000
+    while !stop.load(.Acquire) {
+        let _ = sync_token_to_jump(ssh_host, port, token)
+        host_log("starting reverse SSH tunnel to $ssh_host (127.0.0.1:$port)")
+        let started_ns = std.perf.now_ns()
+        let cmd = std.sys.Command {
+            program: "ssh",
+            args: [
+                "-N", "-T",
+                "-o", "BatchMode=yes",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", "ServerAliveInterval=15",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "ConnectTimeout=10",
+                "-R", "127.0.0.1:$port:127.0.0.1:$port",
+                ssh_host.clone(),
+            ],
+            cwd: "",
+            env: .None,
+            stdout: .Null,
+            stderr: .Capture,
+            timeout_ns: 0,
+        }
+        let opts = std.sys.SpawnOptions {
+            stdin: .Null,
+            stdout: .Null,
+            stderr: .Capture,
+            own_group: true,
+            reset_sigpipe: true,
+        }
+        let tun_child_opt: Option<std.sys.IoChild> = try { .Some(std.sys.spawn_io(cmd, opts)?) } catch { std.sys.IoError { .. } => .None }
+        match move tun_child_opt {
+            .Some(child) => {
+                let tpid = child.pid().to_i32()
+                while !stop.load(.Acquire) {
+                    if (child.try_wait() catch { std.sys.IoError { .. } => .None }) is .Some(_) {
+                        break
+                    }
+                    let _ = Posix.usleep(200000u32)
+                }
+                if stop.load(.Acquire) && tpid > 0 {
+                    let _ = Posix.kill(0 - tpid, SIGTERM_NUM) catch { std.os.Errno { .. } => 0 }
+                }
+                let out_opt: Option<std.sys.Output> = try { .Some(child.close()?) } catch { std.sys.IoError { .. } => .None }
+                if out_opt is .Some(out) && !stop.load(.Acquire) {
+                    host_log("SSH tunnel to $ssh_host exited: ${out.stderr.trim()}")
+                }
+            }
+            .None => (),
+        }
+        if stop.load(.Acquire) {
+            break
+        }
+        if (std.perf.now_ns() - started_ns) > 30000000000u64 {
+            backoff_ms = 1000
+        } else {
+            backoff_ms = if backoff_ms * 2 > 15000 { 15000 } else { backoff_ms * 2 }
+        }
+        let slept: u64 = 0
+        while slept < backoff_ms && !stop.load(.Acquire) {
+            let _ = Posix.usleep(200000u32)
+            slept += 200
+        }
+    }
+}
+
+priv fn cmd_serve(ssh_hosts: Vec<str>, port: u16, use_tunnel: bool) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Signals,
+    std.sys.Random,
+    std.tasks.Tasks,
+    std.os.Libc,
+    pty.PtySys,
+    Posix,
+} {
+    std.sys.Process.ignore_sigpipe()
+    let token = ensure_token()
+    let lhome = home_dir()
+    let ws_root = cache_ws_root()
+    let rroot = runtime_root()
+    let hook_bin = local_bin_path("agy-jump-hook")
+    let exec_bin = local_bin_path("agy-jump-exec")
+    let hname = std.sys.Env.hostname() catch { std.sys.IoError { .. } => posix_hostname() }
+
+    // Snapshot base env for piped subprocesses
+    let base_env: Vec<str> = []
+    let evs = std.sys.Env.vars_bytes()
+    for i in 0..evs.len() {
+        let k = evs[i].key.to_str() catch { std.Malformed { .. } => continue }
+        let v = evs[i].value.to_str() catch { std.Malformed { .. } => continue }
+        base_env.push("$k=$v")
+    }
+
+    cleanup_stale_mounts(rroot)
+    let _ = mkdir_all_ok(rroot)
+    let _ = posix_chmod(rroot, 448u32)
+    save_host_config(HostConfig { ssh_hosts: ssh_hosts.clone(), port: port })
+
+    let dctx = HostDaemonCtx {
+        expected_token: token.clone(),
+        host_name: hname,
+        local_home: lhome,
+        local_ws_root: ws_root,
+        local_runtime_root: rroot,
+        local_hook_bin: hook_bin,
+        local_exec_bin: exec_bin,
+        base_env: base_env,
+    }
+
+    // Open signal watcher BEFORE spawning worker tasks
+    let sig_w_opt: Option<std.sys.SignalWatcher> = try {
+        let w = std.sys.Signals.open([.Int, .Term])?
+        .Some(w)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+
+    let addr = std.sys.SocketAddr.localhost(port)
+    let listener = try {
+        std.sys.Net.listen(addr, std.sys.ListenOptions {})?
+    } catch {
+        std.sys.IoError { .. } => {
+            host_log("failed to bind 127.0.0.1:$port")
+            close_signals_opt(move sig_w_opt)
+            return 1u8
+        }
+    }
+    let listen_raw = std.os.Fd.borrow(listener).raw_fd()
+    host_log("listening on 127.0.0.1:$port (pure Blood, hosts: ${std.text.join(ssh_hosts, ", ")})")
+
+    let stop = std.sync.Atomic.new(false)
+    let active_sessions = std.sync.Atomic.new(0u64)
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(32)
+    let tun_ch = std.sync.Channel.new<str>(16)
+    if use_tunnel {
+        for i in 0..ssh_hosts.len() {
+            let _ = tun_ch.send(ssh_hosts[i].clone())
+        }
+    }
+    std.sync.Channel.close(tun_ch)
+
+    scope {
+        // Reverse SSH tunnel supervisors (up to 8 simultaneous remote hosts; unused slots exit immediately)
+        let t_tun1 = fork {
+            let h_opt: Option<str> = try { .Some(tun_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+            if h_opt is .Some(h) { run_tunnel_supervisor(h, port, token, stop) }
+        }
+        let t_tun2 = fork {
+            let h_opt: Option<str> = try { .Some(tun_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+            if h_opt is .Some(h) { run_tunnel_supervisor(h, port, token, stop) }
+        }
+        let t_tun3 = fork {
+            let h_opt: Option<str> = try { .Some(tun_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+            if h_opt is .Some(h) { run_tunnel_supervisor(h, port, token, stop) }
+        }
+        let t_tun4 = fork {
+            let h_opt: Option<str> = try { .Some(tun_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+            if h_opt is .Some(h) { run_tunnel_supervisor(h, port, token, stop) }
+        }
+        let t_tun5 = fork {
+            let h_opt: Option<str> = try { .Some(tun_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+            if h_opt is .Some(h) { run_tunnel_supervisor(h, port, token, stop) }
+        }
+        let t_tun6 = fork {
+            let h_opt: Option<str> = try { .Some(tun_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+            if h_opt is .Some(h) { run_tunnel_supervisor(h, port, token, stop) }
+        }
+        let t_tun7 = fork {
+            let h_opt: Option<str> = try { .Some(tun_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+            if h_opt is .Some(h) { run_tunnel_supervisor(h, port, token, stop) }
+        }
+        let t_tun8 = fork {
+            let h_opt: Option<str> = try { .Some(tun_ch.recv()?) } catch { std.sync.ChannelClosed { .. } => .None }
+            if h_opt is .Some(h) { run_tunnel_supervisor(h, port, token, stop) }
+        }
+
+        // Session worker pool (handles up to 6 concurrent jump terminals)
+        let t_s1 = fork {
+            while true {
+                let c = conn_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                handle_session(move c, dctx, active_sessions)
+            }
+        }
+        let t_s2 = fork {
+            while true {
+                let c = conn_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                handle_session(move c, dctx, active_sessions)
+            }
+        }
+        let t_s3 = fork {
+            while true {
+                let c = conn_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                handle_session(move c, dctx, active_sessions)
+            }
+        }
+        let t_s4 = fork {
+            while true {
+                let c = conn_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                handle_session(move c, dctx, active_sessions)
+            }
+        }
+        let t_s5 = fork {
+            while true {
+                let c = conn_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                handle_session(move c, dctx, active_sessions)
+            }
+        }
+        let t_s6 = fork {
+            while true {
+                let c = conn_ch.recv() catch { std.sync.ChannelClosed { .. } => break }
+                handle_session(move c, dctx, active_sessions)
+            }
+        }
+
+        // TCP accept loop
+        let t_accept = fork {
+            while !stop.load(.Acquire) {
+                if posix_poll_readable(listen_raw, 200) <= 0 {
+                    continue
+                }
+                let c_opt: Option<std.os.Fd> = try { .Some(std.sys.Net.accept(listener)?) } catch { std.sys.IoError { .. } => .None }
+                let .Some(conn) = c_opt else { continue }
+                match conn_ch.send(move conn) {
+                    .Ok(_) => (),
+                    .Err(.Closed { item }) => std.sys.Net.close_quiet(move item),
+                    .Err(.Full { item }) => std.sys.Net.close_quiet(move item),
+                }
+            }
+            std.sync.Channel.close(conn_ch)
+        }
+
+        // Main thread waits for SIGINT/SIGTERM
+        if sig_w_opt is .Some(w) {
+            while !stop.load(.Acquire) {
+                let sopt = std.sys.Signals.wait(w, .Some(250000000u64)) catch { std.sys.IoError { .. } => .None }
+                if sopt is .Some(_) {
+                    host_log("shutdown signal received")
+                    stop.store(true, .Release)
+                }
+            }
+        } else {
+            while !stop.load(.Acquire) {
+                let _ = Posix.usleep(250000u32)
+            }
+        }
+
+        std.sync.Channel.close(conn_ch)
+        std.tasks.Task.join_ok(move t_tun1)
+        std.tasks.Task.join_ok(move t_tun2)
+        std.tasks.Task.join_ok(move t_tun3)
+        std.tasks.Task.join_ok(move t_tun4)
+        std.tasks.Task.join_ok(move t_tun5)
+        std.tasks.Task.join_ok(move t_tun6)
+        std.tasks.Task.join_ok(move t_tun7)
+        std.tasks.Task.join_ok(move t_tun8)
+        std.tasks.Task.join_ok(move t_accept)
+        std.tasks.Task.join_ok(move t_s1)
+        std.tasks.Task.join_ok(move t_s2)
+        std.tasks.Task.join_ok(move t_s3)
+        std.tasks.Task.join_ok(move t_s4)
+        std.tasks.Task.join_ok(move t_s5)
+        std.tasks.Task.join_ok(move t_s6)
+    }
+
+    std.sync.Channel.release(move tun_ch)
+    std.sync.Channel.close_drain(move conn_ch) { move fd =>
+        std.sys.Net.close_quiet(move fd)
+    }
+
+    close_signals_opt(move sig_w_opt)
+    std.sys.Net.close_quiet(move listener)
+    host_log("stopped")
+    0u8
+}
+
+priv fn install_one_jump(ssh_host: str, port: u16, token: str, client_bin: str, bin_bytes: Vec<u8>) -> bool needs {
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    write_stdout_str("Deploying pure-Blood agy client (${bin_bytes.len()} bytes from $client_bin) to $ssh_host:~/.local/bin/agy ...\n")
+    let rscript = "set -e\nmkdir -p ~/.local/bin ~/.local/state/agy-jump\nchmod 700 ~/.local/state/agy-jump\ncat > ~/.local/bin/agy.tmp\nchmod 755 ~/.local/bin/agy.tmp\nmv -f ~/.local/bin/agy.tmp ~/.local/bin/agy\nprintf '{\"port\":$port}\\n' > ~/.local/state/agy-jump/config.json\nchmod 600 ~/.local/state/agy-jump/config.json\nif [ -f ~/.bashrc ] && ! grep -q '\\.local/bin' ~/.bashrc; then\n  printf '\\n# Added by agy-jump\\nexport PATH=\"$$HOME/.local/bin:$$PATH\"\\n' >> ~/.bashrc\nfi\n"
+
+    let cmd = std.sys.Command {
+        program: "ssh",
+        args: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=10", ssh_host.clone(), rscript],
+        cwd: "",
+        env: .None,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        timeout_ns: 30000000000,
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions.piped()) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Failed to spawn ssh to $ssh_host")
+            return false
+        }
+    }
+    let _ = try { child.write_all(bin_bytes.view_of())?; true } catch { std.sys.IoError { .. } => false }
+    child.close_stdin()
+    let out = child.close() catch { std.sys.IoError { .. } => return false }
+    if out.status != (.Code { code: 0u8 }) {
+        std.sys.Stdio.eprintln("Failed to deploy binary to $ssh_host")
+        return false
+    }
+    if !sync_token_to_jump(ssh_host, port, token) {
+        std.sys.Stdio.eprintln("Failed to sync token to $ssh_host")
+        return false
+    }
+    write_stdout_str("Done! Run `ssh $ssh_host` and type `agy` (or `agy +doctor`).\n")
+    true
+}
+
+priv fn cmd_install_jump(ssh_hosts: Vec<str>, port: u16) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Random,
+    Posix,
+} {
+    let token = ensure_token()
+    let self_bin = std.sys.Process.self_path() catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Failed to resolve own executable path")
+            return 1u8
+        }
+    }
+    // Prefer the dedicated portable `agy-jump-client` binary (GLIBC <= 2.34, no `pty` shim)
+    let client_bin = self_bin.clone()
+    let last_slash: u64 = 0
+    let has_slash = false
+    for i in 0..self_bin.len() {
+        if self_bin.byte(i) == 47u8 {
+            last_slash = i
+            has_slash = true
+        }
+    }
+    if has_slash {
+        let cand = "${self_bin[0..last_slash]}/agy-jump-client"
+        if std.sys.Fs.exists(cand) catch { std.sys.IoError { .. } => false } {
+            client_bin = cand
+        }
+    }
+    let share_cand = "${home_dir()}/.local/share/agy-jump/agy-jump-client"
+    if client_bin == self_bin && (std.sys.Fs.exists(share_cand) catch { std.sys.IoError { .. } => false }) {
+        client_bin = share_cand
+    }
+    let bin_bytes = std.sys.Fs.read(client_bin) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Failed to read binary: $client_bin")
+            return 1u8
+        }
+    }
+
+    let ok = true
+    for i in 0..ssh_hosts.len() {
+        if !install_one_jump(ssh_hosts[i], port, token, client_bin, bin_bytes) {
+            ok = false
+        }
+    }
+    if ok { 0u8 } else { 1u8 }
+}
+
+priv fn print_check(label: str, passed: bool, detail: str, mut all_ok: bool) needs { std.sys.Stdio } {
+    let mark = if passed { "OK  " } else { "FAIL" }
+    if !passed {
+        all_ok = false
+    }
+    write_stdout_str("  [$mark] $label: $detail\n")
+}
+
+priv fn cmd_doctor(ssh_hosts: Vec<str>, port: u16) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Process,
+    std.sys.Stdio,
+} {
+    write_stdout_str("agy-jump doctor (pure Blood):\n")
+    let all_ok = true
+
+    let agy_bin = which_prog("agy")
+    print_check("local agy binary", agy_bin.is_some(), "${agy_bin ?? "missing"} (${get_agy_version()})", mut all_ok)
+
+    let auth_cmd = std.sys.Command {
+        program: "agy",
+        args: ["login", "--status"],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        timeout_ns: 5000000000,
+    }
+    let auth_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(auth_cmd)?) } catch { std.sys.IoError { .. } => .None }
+    match auth_opt {
+        .Some(o) => {
+            print_check("local agy auth", o.status == (.Code { code: 0u8 }), o.stdout.trim(), mut all_ok)
+        }
+        .None => print_check("local agy auth", false, "failed to run agy", mut all_ok),
+    }
+
+    let bwrap = which_prog("bwrap")
+    print_check("bwrap", bwrap.is_some(), bwrap ?? "missing", mut all_ok)
+
+    let fm3 = which_prog("fusermount3")
+    print_check("fusermount3", fm3.is_some(), fm3 ?? "missing", mut all_ok)
+
+    let tp = token_path()
+    let has_tok = std.sys.Fs.exists(tp) catch { std.sys.IoError { .. } => false }
+    print_check("token file", has_tok, tp, mut all_ok)
+
+    let svc_cmd = std.sys.Command {
+        program: "systemctl",
+        args: ["--user", "is-active", "agy-jump-host.service"],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .MergeStdout,
+        timeout_ns: 5000000000,
+    }
+    let svc_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(svc_cmd)?) } catch { std.sys.IoError { .. } => .None }
+    match svc_opt {
+        .Some(o) => {
+            print_check("systemd user service", o.status == (.Code { code: 0u8 }), o.stdout.trim(), mut all_ok)
+        }
+        .None => print_check("systemd user service", false, "systemctl unavailable", mut all_ok),
+    }
+
+    let l_ok = try {
+        let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    print_check("local listener 127.0.0.1:$port", l_ok, if l_ok { "accepting connections" } else { "unreachable" }, mut all_ok)
+
+    let rprobe = "test -x ~/.local/bin/agy && echo BIN=OK || echo BIN=MISSING; test -r ~/.local/state/agy-jump/token && echo TOK=OK || echo TOK=MISSING; ~/.local/bin/agy +version >/dev/null 2>&1 && echo TUN=OK || echo TUN=FAIL"
+    for hi in 0..ssh_hosts.len() {
+        let ssh_host = ssh_hosts[hi]
+        let ssh_cmd = std.sys.Command {
+            program: "ssh",
+            args: ["-o", "BatchMode=yes", "-o", "ConnectTimeout=5", ssh_host.clone(), rprobe.clone()],
+            cwd: "",
+            env: .None,
+            stdout: .Capture,
+            stderr: .Capture,
+            timeout_ns: 10000000000,
+        }
+        let ssh_opt: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(ssh_cmd)?) } catch { std.sys.IoError { .. } => .None }
+        match ssh_opt {
+            .Some(o) => {
+                if o.status != (.Code { code: 0u8 }) {
+                    print_check("ssh $ssh_host", false, o.stderr.trim(), mut all_ok)
+                } else {
+                    let out_s = o.stdout
+                    print_check("ssh $ssh_host", true, "reachable", mut all_ok)
+                    print_check("$ssh_host:~/.local/bin/agy", out_s.contains("BIN=OK"), if out_s.contains("BIN=OK") { "OK" } else { "MISSING" }, mut all_ok)
+                    print_check("$ssh_host:token", out_s.contains("TOK=OK"), if out_s.contains("TOK=OK") { "OK" } else { "MISSING" }, mut all_ok)
+                    print_check("$ssh_host:bridge roundtrip (+version)", out_s.contains("TUN=OK"), if out_s.contains("TUN=OK") { "OK" } else { "FAIL" }, mut all_ok)
+                }
+            }
+            .None => print_check("ssh $ssh_host", false, "failed to run ssh", mut all_ok),
+        }
+    }
+
+    if all_ok { 0u8 } else { 1u8 }
+}
+
+pub fn run_host(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Unix,
+    std.sys.Process,
+    std.sys.Stdio,
+    std.sys.Signals,
+    std.sys.Random,
+    std.tasks.Tasks,
+    std.os.Libc,
+    pty.PtySys,
+    Posix,
+} {
+    let cfg = load_host_config()
+    let cli_hosts: Vec<str> = []
+    let port = cfg.port
+    let use_tunnel = true
+
+    if args.is_empty() {
+        std.sys.Stdio.eprintln("Usage: agy-jump-host <serve|install-jump|doctor|status> [--host h1[,h2...]] [--port 47891] [--no-tunnel]")
+        return 2u8
+    }
+    let sub = args[0]
+    let i: u64 = 1
+    while i < args.len() {
+        let a = args[i]
+        if a == "--host" && i + 1 < args.len() {
+            push_hosts_csv(mut cli_hosts, args[i + 1])
+            i += 2
+            continue
+        }
+        if a == "--port" && i + 1 < args.len() {
+            port = (std.num.parse_u64(args[i + 1]) catch {
+                std.Malformed { .. } => port.to_u64()
+                std.Overflow { .. } => port.to_u64()
+            }).to_u16()
+            i += 2
+            continue
+        }
+        if a == "--no-tunnel" {
+            use_tunnel = false
+            i += 1
+            continue
+        }
+        i += 1
+    }
+
+    let ssh_hosts = if cli_hosts.is_empty() { cfg.ssh_hosts } else { cli_hosts }
+
+    match sub {
+        "serve" => cmd_serve(ssh_hosts, port, use_tunnel),
+        "install-jump" => cmd_install_jump(ssh_hosts, port),
+        "doctor" => cmd_doctor(ssh_hosts, port),
+        "status" => {
+            let cmd = std.sys.Command {
+                program: "systemctl",
+                args: ["--user", "status", "agy-jump-host.service", "--no-pager"],
+                cwd: "",
+                env: .None,
+                stdout: .Inherit,
+                stderr: .Inherit,
+                timeout_ns: 5000000000,
+            }
+            let out = std.sys.Process.run_status(cmd) catch { std.sys.IoError { .. } => return 1u8 }
+            match out.status {
+                .Code { code } => code,
+                _ => 1u8,
+            }
+        }
+        _ => {
+            std.sys.Stdio.eprintln("Unknown subcommand: $sub")
+            2u8
+        }
+    }
+}

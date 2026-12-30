@@ -1,0 +1,45 @@
+Package {
+    name: "agy_jump"
+    version: "0.2.0"
+    toolchain: "0.0.28"
+    entry: "agy_jump.main"
+    deps: [
+        Dep { name: "pty", source: .Blood, caps: [.Fs, .Process, .Env, .Tty], allow_ffi: true }
+        Dep { name: "regex", source: .Blood, caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "lstat",
+            "statvfs",
+            "chmod",
+            "rmdir",
+            "truncate",
+            "mkdir",
+            "symlink",
+            "readlink",
+            "utimensat",
+            "renameat2",
+            "opendir",
+            "readdir",
+            "closedir",
+            "pwrite",
+            "getcwd",
+            "getuid",
+            "getgid",
+            "uname",
+            "kill",
+            "recvmsg",
+            "send",
+            "recv",
+            "shutdown",
+            "close",
+            "fcntl",
+            "poll",
+            "socketpair",
+            "memset",
+            "usleep",
+            "strlen",
+            "memcpy",
+        ]
+    }
+}

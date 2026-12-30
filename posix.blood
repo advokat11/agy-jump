@@ -1,0 +1,561 @@
+namespace agy_jump;
+
+// Low-level Linux x86_64 POSIX bindings via Blood's safe FFI (`extern service`).
+// Uses `@repr(C)` flat structs and `@ptr` slices so no `std.Unsafe` is needed.
+
+pub const AF_UNIX: i32 = 1
+pub const SOCK_STREAM: i32 = 1
+pub const MSG_NOSIGNAL: i32 = 16384
+pub const SHUT_RDWR: i32 = 2
+pub const F_SETFD: i32 = 2
+pub const FD_CLOEXEC: i32 = 1
+pub const POLLIN: i16 = 1
+pub const POLLERR: i16 = 8
+pub const POLLHUP: i16 = 16
+pub const AT_FDCWD: i32 = -100
+pub const AT_SYMLINK_NOFOLLOW: i32 = 256
+pub const UTIME_NOW: i64 = 1073741823
+pub const UTIME_OMIT: i64 = 1073741822
+
+pub const O_RDONLY: i32 = 0
+pub const O_WRONLY: i32 = 1
+pub const O_CREAT: i32 = 64
+pub const O_TRUNC: i32 = 512
+pub const O_CLOEXEC: i32 = 524288
+
+pub const S_IFMT: u32 = 61440    // 0o170000
+pub const S_IFDIR: u32 = 16384   // 0o040000
+pub const S_IFREG: u32 = 32768   // 0o100000
+
+pub const SIGINT_NUM: i32 = 2
+pub const SIGTERM_NUM: i32 = 15
+
+@repr(C)
+pub struct RawStat {
+    pub bytes: [u8; 144],
+}
+
+@repr(C)
+pub struct RawStatVfs {
+    pub bytes: [u8; 112],
+}
+
+@repr(C)
+pub struct RawUtsName {
+    pub bytes: [u8; 390],
+}
+
+@derive(Copy)
+@repr(C)
+pub struct RawTimespecPair {
+    pub atime_sec: i64,
+    pub atime_nsec: i64,
+    pub mtime_sec: i64,
+    pub mtime_nsec: i64,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct RawMsghdr {
+    pub msg_name: u64,
+    pub msg_namelen: u32,
+    pub pad0: u32,
+    pub msg_iov: u64,
+    pub msg_iovlen: u64,
+    pub msg_control: u64,
+    pub msg_controllen: u64,
+    pub msg_flags: i32,
+    pub pad1: i32,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct RawIntPair {
+    pub a: i32,
+    pub b: i32,
+}
+
+@derive(Copy)
+@repr(C)
+pub struct RawPollOne {
+    pub fd: i32,
+    pub events: i16,
+    pub revents: i16,
+}
+
+@derive(Copy, std.Eq)
+pub struct StatInfo {
+    pub mode: u32,
+    pub size: u64,
+    pub atime_ns: i64,
+    pub mtime_ns: i64,
+    pub ctime_ns: i64,
+    pub nlink: u32,
+    pub ino: u64,
+}
+
+@derive(Copy, std.Eq)
+pub struct StatVfsInfo {
+    pub bsize: u64,
+    pub frsize: u64,
+    pub blocks: u64,
+    pub bfree: u64,
+    pub bavail: u64,
+    pub files: u64,
+    pub ffree: u64,
+    pub namemax: u64,
+}
+
+pub struct DirItem {
+    pub name: str,
+    pub mode: u32,
+    pub size: u64,
+    pub mtime_ns: i64,
+    pub nlink: u32,
+    pub ino: u64,
+}
+
+pub shareable extern service Posix {
+    fn lstat(path: std.ffi.CStr, mut st: RawStat) -> i32 fails { std.os.Errno } = "lstat";
+    fn statvfs(path: std.ffi.CStr, mut sv: RawStatVfs) -> i32 fails { std.os.Errno } = "statvfs";
+    fn chmod(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "chmod";
+    fn rmdir(path: std.ffi.CStr) -> i32 fails { std.os.Errno } = "rmdir";
+    fn truncate(path: std.ffi.CStr, len: i64) -> i32 fails { std.os.Errno } = "truncate";
+    fn mkdir(path: std.ffi.CStr, mode: u32) -> i32 fails { std.os.Errno } = "mkdir";
+    fn symlink(target: std.ffi.CStr, linkpath: std.ffi.CStr) -> i32 fails { std.os.Errno } = "symlink";
+    fn readlink(path: std.ffi.CStr, mut buf: [u8]) -> i64 fails { std.os.Errno } = "readlink";
+    fn utimensat(dirfd: i32, path: std.ffi.CStr, times: RawTimespecPair, flags: i32) -> i32 fails { std.os.Errno } = "utimensat";
+    fn renameat2(olddirfd: i32, oldpath: std.ffi.CStr, newdirfd: i32, newpath: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "renameat2";
+    fn opendir(path: std.ffi.CStr) -> u64 = "opendir";
+    fn readdir(dirp: u64) -> u64 = "readdir";
+    fn closedir(dirp: u64) -> i32 = "closedir";
+    fn pwrite(fd: i32, buf: [u8], offset: i64) -> i64 fails { std.os.Errno } = "pwrite";
+    fn getcwd(mut buf: [u8]) -> u64 = "getcwd";
+    fn getuid() -> u32 = "getuid";
+    fn getgid() -> u32 = "getgid";
+    fn uname(mut buf: RawUtsName) -> i32 fails { std.os.Errno } = "uname";
+    fn kill(pid: i32, sig: i32) -> i32 fails { std.os.Errno } = "kill";
+    fn send(fd: i32, buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "send";
+    fn recv(fd: i32, mut buf: [u8], flags: i32) -> i64 fails { std.os.Errno } = "recv";
+    fn shutdown(fd: i32, how: i32) -> i32 fails { std.os.Errno } = "shutdown";
+    fn close_raw(fd: i32) -> i32 = "close";
+    fn fcntl_int(fd: i32, cmd: i32, ...arg: i32) -> i32 fails { std.os.Errno } = "fcntl";
+    fn poll_one(mut pfd: RawPollOne, nfds: u64, timeout_ms: i32) -> i32 fails { std.os.Errno } = "poll";
+    fn socketpair(domain: i32, ty: i32, proto: i32, mut sv: RawIntPair) -> i32 fails { std.os.Errno } = "socketpair";
+    fn recvmsg(fd: i32, mut hdr: RawMsghdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg";
+    fn memset_addr(@ptr mut buf: [u8], c: i32, n: u64) -> u64 = "memset";
+    fn memcpy_from_addr(@ptr mut dst: [u8], src: u64, n: u64) -> u64 = "memcpy";
+    fn strlen_addr(src: u64) -> u64 = "strlen";
+    fn usleep(usec: u32) -> i32 = "usleep";
+}
+
+pub fn le_u32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32())
+        | ((b[off + 1].to_u32()) << 8u32)
+        | ((b[off + 2].to_u32()) << 16u32)
+        | ((b[off + 3].to_u32()) << 24u32)
+}
+
+pub fn le_i32(b: [u8], off: u64) -> i32 {
+    le_u32(b, off).to_i32()
+}
+
+pub fn le_u64(b: [u8], off: u64) -> u64 {
+    (le_u32(b, off).to_u64()) | ((le_u32(b, off + 4).to_u64()) << 32u64)
+}
+
+pub fn le_i64(b: [u8], off: u64) -> i64 {
+    le_u64(b, off).to_i64()
+}
+
+pub fn be_u32(b: [u8], off: u64) -> u32 {
+    ((b[off].to_u32()) << 24u32)
+        | ((b[off + 1].to_u32()) << 16u32)
+        | ((b[off + 2].to_u32()) << 8u32)
+        | (b[off + 3].to_u32())
+}
+
+pub fn stat_info_from_raw(raw: RawStat) -> StatInfo {
+    let b: [u8] = raw.bytes
+    let ino = le_u64(b, 8)
+    let nlink = le_u64(b, 16).to_u32()
+    let mode = le_u32(b, 24)
+    let size = le_i64(b, 48).to_u64()
+    let atim_sec = le_i64(b, 72)
+    let atim_nsec = le_i64(b, 80)
+    let mtim_sec = le_i64(b, 88)
+    let mtim_nsec = le_i64(b, 96)
+    let ctim_sec = le_i64(b, 104)
+    let ctim_nsec = le_i64(b, 112)
+    StatInfo {
+        mode: mode,
+        size: size,
+        atime_ns: atim_sec * 1000000000 + atim_nsec,
+        mtime_ns: mtim_sec * 1000000000 + mtim_nsec,
+        ctime_ns: ctim_sec * 1000000000 + ctim_nsec,
+        nlink: nlink,
+        ino: ino,
+    }
+}
+
+pub fn posix_lstat(path: str) -> Result<StatInfo, i32> needs { Posix } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        let raw = RawStat { bytes: [0u8; 144] }
+        let rc = try { Posix.lstat(cpath, mut raw)? } catch { std.os.Errno { code } => return .Err(code) }
+        if rc < 0 {
+            return .Err(std.os.EIO)
+        }
+        .Ok(stat_info_from_raw(raw))
+    }
+}
+
+pub fn posix_statvfs(path: str) -> Result<StatVfsInfo, i32> needs { Posix } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        let raw = RawStatVfs { bytes: [0u8; 112] }
+        let _ = try { Posix.statvfs(cpath, mut raw)? } catch { std.os.Errno { code } => return .Err(code) }
+        let b: [u8] = raw.bytes
+        .Ok(StatVfsInfo {
+            bsize: le_u64(b, 0),
+            frsize: le_u64(b, 8),
+            blocks: le_u64(b, 16),
+            bfree: le_u64(b, 24),
+            bavail: le_u64(b, 32),
+            files: le_u64(b, 40),
+            ffree: le_u64(b, 48),
+            namemax: le_u64(b, 80),
+        })
+    }
+}
+
+pub fn posix_chmod(path: str, mode: u32) -> Result<(), i32> needs { Posix } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        let _ = try { Posix.chmod(cpath, mode)? } catch { std.os.Errno { code } => return .Err(code) }
+        .Ok(())
+    }
+}
+
+pub fn posix_rmdir(path: str) -> Result<(), i32> needs { Posix } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        let _ = try { Posix.rmdir(cpath)? } catch { std.os.Errno { code } => return .Err(code) }
+        .Ok(())
+    }
+}
+
+pub fn posix_truncate(path: str, len: i64) -> Result<(), i32> needs { Posix } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        let _ = try { Posix.truncate(cpath, len)? } catch { std.os.Errno { code } => return .Err(code) }
+        .Ok(())
+    }
+}
+
+pub fn posix_mkdir(path: str, mode: u32) -> Result<(), i32> needs { Posix } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        let _ = try { Posix.mkdir(cpath, mode)? } catch { std.os.Errno { code } => return .Err(code) }
+        .Ok(())
+    }
+}
+
+pub fn posix_symlink(target: str, linkpath: str) -> Result<(), i32> needs { Posix } {
+    provide { std.mem.Arena } {
+        let ct = std.ffi.CStr.from_str(target) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        let cl = std.ffi.CStr.from_str(linkpath) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        let _ = try { Posix.symlink(ct, cl)? } catch { std.os.Errno { code } => return .Err(code) }
+        .Ok(())
+    }
+}
+
+pub fn posix_utimens(path: str, atime_ns: i64, mtime_ns: i64) -> Result<(), i32> needs { Posix } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        let a_sec: i64 = if atime_ns == -2 { 0 } else if atime_ns < 0 { 0 } else { atime_ns / 1000000000 }
+        let a_nsec: i64 = if atime_ns == -2 { UTIME_NOW } else if atime_ns < 0 { UTIME_OMIT } else { atime_ns % 1000000000 }
+        let m_sec: i64 = if mtime_ns == -2 { 0 } else if mtime_ns < 0 { 0 } else { mtime_ns / 1000000000 }
+        let m_nsec: i64 = if mtime_ns == -2 { UTIME_NOW } else if mtime_ns < 0 { UTIME_OMIT } else { mtime_ns % 1000000000 }
+        let tp = RawTimespecPair {
+            atime_sec: a_sec,
+            atime_nsec: a_nsec,
+            mtime_sec: m_sec,
+            mtime_nsec: m_nsec,
+        }
+        let _ = try { Posix.utimensat(AT_FDCWD, cpath, tp, AT_SYMLINK_NOFOLLOW)? } catch { std.os.Errno { code } => return .Err(code) }
+        .Ok(())
+    }
+}
+
+pub fn posix_rename(old_path: str, new_path: str, flags: u32) -> Result<(), i32> needs { Posix } {
+    provide { std.mem.Arena } {
+        let co = std.ffi.CStr.from_str(old_path) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        let cn = std.ffi.CStr.from_str(new_path) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        let _ = try { Posix.renameat2(AT_FDCWD, co, AT_FDCWD, cn, flags)? } catch { std.os.Errno { code } => return .Err(code) }
+        .Ok(())
+    }
+}
+
+pub fn posix_readdir(dir_path: str) -> Result<Vec<DirItem>, i32> needs { Posix } {
+    let dirp = provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(dir_path) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        Posix.opendir(cpath)
+    }
+    if dirp == 0 {
+        match posix_lstat(dir_path) {
+            .Err(code) => return .Err(code),
+            .Ok(_) => return .Err(std.os.EACCES),
+        }
+    }
+    defer {
+        let _ = Posix.closedir(dirp)
+    }
+    let out: Vec<DirItem> = []
+    let name_buf = std.bytes.Bytes.zeroed(512)
+    while true {
+        let ent = Posix.readdir(dirp)
+        if ent == 0 {
+            break
+        }
+        // On Linux x86_64 struct dirent: d_name is at offset 19
+        let name_ptr = ent + 19
+        let nlen = Posix.strlen_addr(name_ptr)
+        if nlen == 0 {
+            continue
+        }
+        if nlen > name_buf.len() {
+            name_buf.resize(nlen, 0)
+        }
+        let _ = Posix.memcpy_from_addr(mut name_buf.slice_mut(0, nlen), name_ptr, nlen)
+        let name = name_buf.to_str_range(0, nlen) catch { std.Malformed { .. } => continue }
+        if name == "." || name == ".." {
+            continue
+        }
+        let child = if dir_path == "/" { "/$name" } else { "$dir_path/$name" }
+        match posix_lstat(child) {
+            .Ok(st) => {
+                out.push(DirItem {
+                    name: name,
+                    mode: st.mode,
+                    size: st.size,
+                    mtime_ns: st.mtime_ns,
+                    nlink: st.nlink,
+                    ino: st.ino,
+                })
+            }
+            .Err(_) => {
+                out.push(DirItem {
+                    name: name,
+                    mode: 0,
+                    size: 0,
+                    mtime_ns: 0,
+                    nlink: 1,
+                    ino: 0,
+                })
+            }
+        }
+    }
+    .Ok(out)
+}
+
+pub fn posix_getcwd() -> str needs { Posix } {
+    let buf = std.bytes.Bytes.zeroed(4096)
+    let ptr = Posix.getcwd(mut buf.slice_mut(0, 4096))
+    if ptr == 0 {
+        return "/"
+    }
+    let n = cstr_len_in(buf.view_of())
+    buf.to_str_range(0, n) catch { std.Malformed { .. } => "/" }
+}
+
+pub fn cstr_len_in(b: [u8]) -> u64 {
+    for i in 0..b.len() {
+        if b[i] == 0 {
+            return i
+        }
+    }
+    b.len()
+}
+
+pub fn cstr_slice_to_str(b: [u8], start: u64, max_len: u64) -> str {
+    let end = start
+    while end < start + max_len && end < b.len() && b[end] != 0 {
+        end += 1
+    }
+    let tmp = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        tmp.push_byte(b[i])
+    }
+    tmp.to_str() catch { std.Malformed { .. } => "Linux" }
+}
+
+pub fn posix_os_string() -> str needs { Posix } {
+    let u = RawUtsName { bytes: [0u8; 390] }
+    let ok = try {
+        let _ = Posix.uname(mut u)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if !ok {
+        return "Linux x86_64"
+    }
+    let b: [u8] = u.bytes
+    let sysname = cstr_slice_to_str(b, 0, 65)
+    let release = cstr_slice_to_str(b, 130, 65)
+    let machine = cstr_slice_to_str(b, 260, 65)
+    "$sysname $release $machine"
+}
+
+pub fn posix_hostname() -> str needs { Posix } {
+    let u = RawUtsName { bytes: [0u8; 390] }
+    let ok = try {
+        let _ = Posix.uname(mut u)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    if !ok {
+        return "jump"
+    }
+    let b: [u8] = u.bytes
+    cstr_slice_to_str(b, 65, 65)
+}
+
+pub fn posix_readlink(path: str) -> Result<str, i32> needs { Posix } {
+    provide { std.mem.Arena } {
+        let cpath = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        let buf = std.bytes.Bytes.zeroed(4096)
+        let n = try { Posix.readlink(cpath, mut buf.slice_mut(0, 4096))? } catch { std.os.Errno { code } => return .Err(code) }
+        if n < 0 {
+            return .Err(std.os.EIO)
+        }
+        let s = buf.to_str_range(0, n.to_u64()) catch { std.Malformed { .. } => return .Err(std.os.EINVAL) }
+        .Ok(s)
+    }
+}
+
+pub fn posix_write_all_fd(fd: i32, data: [u8]) -> Result<(), i32> needs { std.os.Libc } {
+    let off: u64 = 0
+    while off < data.len() {
+        let slice = data[off..data.len()]
+        let n = try { std.os.Libc.write(fd, slice)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                return .Err(code)
+            }
+        }
+        if n <= 0 {
+            return .Err(std.os.EPIPE)
+        }
+        off += n.to_u64()
+    }
+    .Ok(())
+}
+
+pub fn posix_send_all(fd: i32, data: [u8]) -> Result<(), i32> needs { Posix } {
+    let off: u64 = 0
+    while off < data.len() {
+        let slice = data[off..data.len()]
+        let n = try { Posix.send(fd, slice, MSG_NOSIGNAL)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                return .Err(code)
+            }
+        }
+        if n <= 0 {
+            return .Err(std.os.EPIPE)
+        }
+        off += n.to_u64()
+    }
+    .Ok(())
+}
+
+pub fn posix_recv_exact(fd: i32, n: u64) -> Option<std.bytes.Bytes> needs { Posix } {
+    let buf = std.bytes.Bytes.zeroed(n)
+    let got: u64 = 0
+    while got < n {
+        let r = try { Posix.recv(fd, mut buf.slice_mut(got, n), 0)? } catch {
+            std.os.Errno { code } => {
+                if code == std.os.EINTR {
+                    continue
+                }
+                return .None
+            }
+        }
+        if r <= 0 {
+            return .None
+        }
+        got += r.to_u64()
+    }
+    .Some(buf)
+}
+
+pub fn posix_poll_readable(fd: i32, timeout_ms: i32) -> i32 needs { Posix } {
+    let p = RawPollOne { fd: fd, events: POLLIN, revents: 0 }
+    let rc = try { Posix.poll_one(mut p, 1, timeout_ms)? } catch {
+        std.os.Errno { code } => {
+            if code == std.os.EINTR {
+                return 0
+            }
+            return -1
+        }
+    }
+    if rc > 0 {
+        if (p.revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+            return 1
+        }
+    }
+    0
+}
+
+pub fn posix_recv_fd_scm_rights(sock_fd: i32) -> Result<i32, i32> needs { Posix } {
+    let data_buf = std.bytes.Bytes.zeroed(16)
+    let ctrl_buf = std.bytes.Bytes.zeroed(32)
+    let iov_buf = std.bytes.Bytes.zeroed(16)
+
+    let data_addr = Posix.memset_addr(mut data_buf.slice_mut(0, 16), 0, 16)
+    let ctrl_addr = Posix.memset_addr(mut ctrl_buf.slice_mut(0, 32), 0, 32)
+    let iov_addr = Posix.memset_addr(mut iov_buf.slice_mut(0, 16), 0, 16)
+
+    // struct iovec { void *iov_base; size_t iov_len; }
+    iov_buf.put_u64_le(0, data_addr)
+    iov_buf.put_u64_le(8, 16)
+
+    let hdr = RawMsghdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        pad0: 0,
+        msg_iov: iov_addr,
+        msg_iovlen: 1,
+        msg_control: ctrl_addr,
+        msg_controllen: 24,
+        msg_flags: 0,
+        pad1: 0,
+    }
+    let r = try { Posix.recvmsg(sock_fd, mut hdr, 0)? } catch {
+        std.os.Errno { code } => return .Err(code)
+    }
+    // Keep buffers pinned until after recvmsg returns
+    if data_buf.len() == 0 || iov_buf.len() == 0 {
+        return .Err(std.os.EIO)
+    }
+    if r < 0 || hdr.msg_controllen < 20 {
+        return .Err(std.os.EIO)
+    }
+    let cmsg_level = le_i32(ctrl_buf.view_of(), 8)
+    let cmsg_type = le_i32(ctrl_buf.view_of(), 12)
+    if cmsg_level != 1 || cmsg_type != 1 {
+        return .Err(std.os.EIO)
+    }
+    let received_fd = le_i32(ctrl_buf.view_of(), 16)
+    if received_fd < 0 {
+        return .Err(std.os.EIO)
+    }
+    .Ok(received_fd)
+}

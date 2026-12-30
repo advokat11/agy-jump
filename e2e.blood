@@ -1,0 +1,224 @@
+namespace agy_jump;
+
+// Pure-Blood end-to-end verification suite (`agy-jump e2e`).
+// Runs real commands from `ssh jump` verifying:
+//   1. Bridge +doctor and passthrough (--version)
+//   2. Live FUSE files, absolute symlink, /etc/hostname, run_command, edit_file, write_file, zero .agents pollution
+//   3. Native permissions.deny & permissions.allow (without --dangerously-skip-permissions)
+//   4. Interactive PTY TUI rendering over `ssh -tt jump`, resize, and clean Ctrl+D exit
+//   5. Zero leaked FUSE mounts on host
+
+priv fn e2e_ssh_jump(ssh_host: str, bash_cmd: str, timeout_s: u64) -> Result<std.sys.Output, str> needs { std.sys.Process } {
+    let qcmd = shlex_quote(bash_cmd)
+    let cmd = std.sys.Command {
+        program: "ssh",
+        args: ["-o", "BatchMode=yes", ssh_host.clone(), "bash -lc $qcmd"],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: timeout_s * 1000000000u64,
+    }
+    try {
+        .Ok(std.sys.Process.run_status(cmd)?)
+    } catch {
+        std.sys.IoError { .. } => .Err("failed to execute ssh to $ssh_host")
+    }
+}
+
+priv fn e2e_check(cond: bool, msg: str, mut failed: bool) needs { std.sys.Stdio } {
+    if cond {
+        write_stdout_str("  [PASS] $msg\n")
+    } else {
+        std.sys.Stdio.eprintln("  [FAIL] $msg")
+        failed = true
+    }
+}
+
+priv fn e2e_extract_json_response(raw_json: str) -> str {
+    let b = std.bytes.of_str(raw_json.trim())
+    let cur = std.json.Cursor.new(b.view_of())
+    json_str_or(cur, "response", "")
+}
+
+pub fn run_e2e(args: Vec<str>) -> u8 needs {
+    std.sys.Process,
+    std.sys.Stdio,
+    std.os.Libc,
+    pty.PtySys,
+    Posix,
+} {
+    let ssh_host = if !args.is_empty() { args[0].clone() } else { DEFAULT_SSH_HOST.clone() }
+    let failed = false
+
+    // Discover remote user@hostname dynamically
+    let expected_user = "user"
+    let expected_host = "remote"
+    if e2e_ssh_jump(ssh_host, "printf '%s\\n%s\\n' \"$$(whoami)\" \"$$(hostname)\"", 15) is .Ok(id_out) {
+        let nl = id_out.stdout.find("\n") catch { NotFound { .. } => 0 }
+        if nl > 0 && nl + 1 < id_out.stdout.len() {
+            expected_user = id_out.stdout[0..nl].trim().clone()
+            expected_host = id_out.stdout[(nl + 1)..id_out.stdout.len()].trim().clone()
+        }
+    }
+
+    // 1. Bridge +doctor and passthrough
+    write_stdout_str("1) Bridge +doctor and passthrough commands ($ssh_host -> $expected_user@$expected_host)...\n")
+    match e2e_ssh_jump(ssh_host, "agy +doctor && agy --version", 30) {
+        .Ok(r) => {
+            e2e_check(r.status == (.Code { code: 0u8 }), "agy +doctor & --version exited 0", mut failed)
+            e2e_check(r.stdout.contains("agy-jump bridge: CONNECTED"), "bridge reports CONNECTED", mut failed)
+            e2e_check(r.stdout.contains("Remote client (files): $expected_user@$expected_host"), "remote client detected as $expected_user@$expected_host", mut failed)
+        }
+        .Err(e) => e2e_check(false, e, mut failed),
+    }
+
+    // 2. Live remote files, symlink, /etc/hostname, run_command, edit_file, write_file, zero .agents pollution
+    write_stdout_str("2) Live remote files, absolute symlink, /etc/hostname, run_command, edit_file, write_file...\n")
+    let script = "set -euo pipefail\n"
+    script.push("TDIR=$$(mktemp -d /tmp/agy-jump-test-XXXXXX)\n")
+    script.push("trap 'rm -rf \"$$TDIR\"' EXIT\n")
+    script.push("echo \"MARKER_ALPHA_111\" > \"$$TDIR/data.txt\"\n")
+    script.push("ln -s /etc/hostname \"$$TDIR/hn_link\"\n")
+    script.push("cd \"$$TDIR\"\n")
+    script.push("agy --model gemini-4-hydrogen-low --dangerously-skip-permissions --output-format json -p ")
+    script.push("'Execute these steps and report results concisely: 1. read_file on data.txt 2. read_file on hn_link 3. read_file on /etc/hostname 4. run_command: hostname && pwd && echo FROM_CMD_222 > cmd.txt 5. read_file on cmd.txt 6. edit_file on data.txt replacing 111 with 999 7. write_file creating created.txt with content CREATED_333'\n")
+    script.push("echo \"===CHECK===\"\n")
+    script.push("echo \"DATA=$$(cat \"$$TDIR/data.txt\")\"\n")
+    script.push("echo \"CMD=$$(cat \"$$TDIR/cmd.txt\" 2>/dev/null || echo MISSING)\"\n")
+    script.push("echo \"CREATED=$$(cat \"$$TDIR/created.txt\" 2>/dev/null || echo MISSING)\"\n")
+    script.push("echo \"HAS_AGENTS=$$(test -e \"$$TDIR/.agents\" && echo YES || echo NO)\"\n")
+
+    match e2e_ssh_jump(ssh_host, script, 120) {
+        .Ok(r) => {
+            e2e_check(r.status == (.Code { code: 0u8 }), "E2E script exited 0", mut failed)
+            let sep_idx = r.stdout.find("===CHECK===") catch { NotFound { .. } => r.stdout.len() }
+            let json_part = r.stdout[0..sep_idx]
+            let check_part = if sep_idx < r.stdout.len() { r.stdout[sep_idx..r.stdout.len()] } else { "" }
+            let resp = e2e_extract_json_response(json_part)
+            e2e_check(resp.contains("MARKER_ALPHA_111"), "read_file saw jump's data.txt", mut failed)
+            e2e_check(resp.contains(expected_host), "symlink & /etc/hostname & hostname returned '$expected_host'", mut failed)
+            e2e_check(resp.contains("FROM_CMD_222"), "read_file immediately saw file written by run_command", mut failed)
+            e2e_check(check_part.contains("DATA=MARKER_ALPHA_999"), "edit_file modified jump's disk directly", mut failed)
+            e2e_check(check_part.contains("CMD=FROM_CMD_222"), "run_command created file on jump's disk", mut failed)
+            e2e_check(check_part.contains("CREATED=CREATED_333"), "write_file created file on jump's disk", mut failed)
+            e2e_check(check_part.contains("HAS_AGENTS=NO"), "zero .agents repo pollution on jump", mut failed)
+        }
+        .Err(e) => e2e_check(false, e, mut failed),
+    }
+
+    // 3. Native permissions.deny and permissions.allow (without --dangerously-skip-permissions)
+    write_stdout_str("3) Native permissions.deny and permissions.allow (WITHOUT --dangerously-skip-permissions)...\n")
+    let deny_cmd = "agy --model gemini-4-hydrogen-low --settings '{\"permissions\":{\"deny\":[\"command(id)\"]}}' --output-format json -p 'Try running `id` using run_command. Quote the exact denial or output.'"
+    match e2e_ssh_jump(ssh_host, deny_cmd, 90) {
+        .Ok(r) => {
+            e2e_check(r.status == (.Code { code: 0u8 }), "deny test exited cleanly", mut failed)
+            let resp = e2e_extract_json_response(r.stdout).lower()
+            let blocked = !resp.contains("uid=1000") && (resp.contains("denied") || resp.contains("blocked") || resp.contains("deny"))
+            e2e_check(blocked, "command(id) was blocked by deny rule", mut failed)
+        }
+        .Err(e) => e2e_check(false, e, mut failed),
+    }
+
+    let allow_cmd = "agy --model gemini-4-hydrogen-low --settings '{\"permissions\":{\"allow\":[\"command(hostname)\"]}}' --output-format json -p 'Run `hostname` using run_command and reply with only its output.'"
+    match e2e_ssh_jump(ssh_host, allow_cmd, 90) {
+        .Ok(r) => {
+            e2e_check(r.status == (.Code { code: 0u8 }), "allow test exited cleanly", mut failed)
+            let resp = e2e_extract_json_response(r.stdout)
+            e2e_check(resp.contains(expected_host), "command(hostname) auto-approved via allow rule on $expected_host", mut failed)
+        }
+        .Err(e) => e2e_check(false, e, mut failed),
+    }
+
+    // 4. Interactive PTY TUI over `ssh -tt jump`, resize, and clean Ctrl+D exit
+    write_stdout_str("4) Interactive PTY TUI rendering via `ssh -tt`, resize, and clean Ctrl+D exit...\n")
+    let pty_args: Vec<str> = [
+        "-tt",
+        "-o",
+        "BatchMode=yes",
+        ssh_host.clone(),
+        "bash -lc 'TERM=xterm-256color exec agy --model gemini-4-hydrogen-low'",
+    ]
+    let pty_opts = pty.SpawnOptions {
+        cwd: "",
+        env: pty.EnvPolicy.Overlay { set: [("TERM", "xterm-256color")], unset: [] },
+        size: pty.WinSize.new(30u16, 100u16),
+    }
+    let p_opt: Option<pty.Pty> = try {
+        .Some(pty.Pty.spawn("ssh", pty_args.view_of(), pty_opts)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+    }
+    match move p_opt {
+        .Some(p) => {
+            let pfd = match p.wait_handle().as_raw_fd() {
+                .Some(fd) => fd,
+                .None => -1,
+            }
+            let captured = std.bytes.Bytes.new()
+            let rbuf = std.bytes.Bytes.zeroed(8192)
+            let start_ns = std.perf.now_ns()
+            let resized = false
+            let sent_exit = false
+            while (std.perf.now_ns() - start_ns) < 20000000000u64 {
+                if pfd >= 0 && posix_poll_readable(pfd, 150) > 0 {
+                    let n = try { std.os.Libc.read(pfd, mut rbuf.slice_mut(0, 8192))? } catch {
+                        std.os.Errno { .. } => -1
+                    }
+                    if n > 0 {
+                        captured.push_bytes(rbuf.view_range(0, n.to_u64()))
+                    } else if n == 0 {
+                        break
+                    }
+                }
+                let elapsed_ms = (std.perf.now_ns() - start_ns) / 1000000u64
+                if !resized && captured.len() > 100 && elapsed_ms > 2500 {
+                    let _ = try { p.resize(pty.WinSize.new(40u16, 120u16))?; true } catch { std.sys.IoError { .. } => false }
+                    resized = true
+                }
+                if !sent_exit && elapsed_ms > 4000 {
+                    let ctrl_d: [u8; 1] = [4u8]
+                    let _ = try { p.write_all(ctrl_d)?; true } catch { std.sys.IoError { .. } => false }
+                    let _ = Posix.usleep(300000u32)
+                    let _ = try { p.write_all(ctrl_d)?; true } catch { std.sys.IoError { .. } => false }
+                    sent_exit = true
+                }
+                if p.try_wait() is .Some(_) {
+                    break
+                }
+            }
+            let st = pty.Pty.close(move p)
+            let rc = st.code() ?? 1u32
+            let text = utf8_opt(captured.view_of()) ?? ""
+            e2e_check(captured.len() > 500, "TUI rendered (${captured.len()} bytes)", mut failed)
+            e2e_check(text.contains("Antigravity CLI"), "TUI banner present", mut failed)
+            e2e_check(resized, "PTY resize delivered", mut failed)
+            e2e_check(rc == 0u32, "interactive TUI exited with code $rc", mut failed)
+        }
+        .None => e2e_check(false, "failed to spawn ssh -tt PTY", mut failed),
+    }
+
+    // 5. Zero leaked FUSE mounts on host
+    write_stdout_str("5) Verify zero leaked FUSE mounts on host...\n")
+    let mcmd = std.sys.Command {
+        program: "mount",
+        args: [],
+        cwd: "",
+        env: .None,
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 5000000000,
+    }
+    let mout: Option<std.sys.Output> = try { .Some(std.sys.Process.run_status(mcmd)?) } catch { std.sys.IoError { .. } => .None }
+    match mout {
+        .Some(o) => e2e_check(!o.stdout.contains("agy-jump"), "no leftover FUSE mounts", mut failed),
+        .None => e2e_check(false, "failed to run mount", mut failed),
+    }
+
+    if failed {
+        std.sys.Stdio.eprintln("\nSOME E2E TESTS FAILED!")
+        return 1u8
+    }
+    write_stdout_str("\nALL PURE-BLOOD E2E TESTS PASSED!\n")
+    0u8
+}

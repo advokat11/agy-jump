@@ -1,0 +1,243 @@
+namespace agy_jump;
+
+// Shared binary multiplexed wire protocol for agy-jump.
+//
+// Frame layout (9-byte header, big-endian):
+//   [msg_type: u8][stream_id: u32 BE][length: u32 BE][payload: length bytes]
+//
+// Blob payload layout for FS_REQ / FS_RESP:
+//   [meta_len: u32 BE][meta JSON UTF-8][raw binary data]
+
+pub const PROTOCOL_VERSION: u64 = 1
+pub const MAX_FRAME_SIZE: u64 = 67108864 // 64 MiB
+
+// Session control frames (stream_id == 0)
+pub const MSG_HELLO_REQ: u8 = 1
+pub const MSG_HELLO_OK: u8 = 2
+pub const MSG_HELLO_ERR: u8 = 3
+pub const MSG_STDIN_DATA: u8 = 4
+pub const MSG_STDOUT_DATA: u8 = 5
+pub const MSG_STDERR_DATA: u8 = 6
+pub const MSG_STDIN_EOF: u8 = 7
+pub const MSG_RESIZE: u8 = 8
+pub const MSG_SIGNAL: u8 = 9
+pub const MSG_EXIT: u8 = 10
+pub const MSG_PING: u8 = 11
+pub const MSG_PONG: u8 = 12
+
+// Filesystem RPC frames (stream_id == req_id)
+pub const MSG_FS_REQ: u8 = 16
+pub const MSG_FS_RESP: u8 = 17
+
+// Remote command execution frames (stream_id == exec_id)
+pub const MSG_EXEC_START: u8 = 32
+pub const MSG_EXEC_STDOUT: u8 = 33
+pub const MSG_EXEC_STDERR: u8 = 34
+pub const MSG_EXEC_STDIN: u8 = 35
+pub const MSG_EXEC_STDIN_EOF: u8 = 36
+pub const MSG_EXEC_SIGNAL: u8 = 37
+pub const MSG_EXEC_EXIT: u8 = 38
+
+pub struct Frame {
+    pub msg_type: u8,
+    pub stream_id: u32,
+    pub payload: std.bytes.Bytes,
+}
+
+pub fn encode_frame(msg_type: u8, stream_id: u32, payload: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(9 + payload.len())
+    out.push_byte(msg_type)
+    out.push_u32_be(stream_id)
+    out.push_u32_be(payload.len().to_u32())
+    if payload.len() > 0 {
+        out.push_bytes(payload)
+    }
+    out
+}
+
+pub fn send_frame_fd(fd: i32, msg_type: u8, stream_id: u32, payload: [u8]) -> Result<(), i32> needs { Posix } {
+    let frame = encode_frame(msg_type, stream_id, payload)
+    posix_send_all(fd, frame.view_of())
+}
+
+pub fn send_str_frame_fd(fd: i32, msg_type: u8, stream_id: u32, text: str) -> Result<(), i32> needs { Posix } {
+    let b = std.bytes.of_str(text)
+    send_frame_fd(fd, msg_type, stream_id, b.view_of())
+}
+
+pub fn recv_frame_fd(fd: i32) -> Option<Frame> needs { Posix } {
+    let hdr = posix_recv_exact(fd, 9)?
+    let hv = hdr.view_of()
+    let msg_type = hv[0]
+    let stream_id = be_u32(hv, 1)
+    let length = be_u32(hv, 5).to_u64()
+    if length > MAX_FRAME_SIZE {
+        return .None
+    }
+    let payload = if length == 0 {
+        std.bytes.Bytes.new()
+    } else {
+        posix_recv_exact(fd, length)?
+    }
+    .Some(Frame {
+        msg_type: msg_type,
+        stream_id: stream_id,
+        payload: payload,
+    })
+}
+
+pub fn pack_blob_msg(meta_json: str, data: [u8]) -> std.bytes.Bytes {
+    let mb = std.bytes.of_str(meta_json)
+    let out = std.bytes.Bytes.with_capacity(4 + mb.len() + data.len())
+    out.push_u32_be(mb.len().to_u32())
+    out.push_bytes(mb.view_of())
+    if data.len() > 0 {
+        out.push_bytes(data)
+    }
+    out
+}
+
+pub struct BlobParts {
+    pub meta_json: str,
+    pub data: std.bytes.Bytes,
+}
+
+pub fn unpack_blob_msg(payload: [u8]) -> Option<BlobParts> {
+    if payload.len() < 4 {
+        return .None
+    }
+    let mlen = be_u32(payload, 0).to_u64()
+    if 4 + mlen > payload.len() {
+        return .None
+    }
+    let meta = std.text.from_utf8_slice(payload[4..(4 + mlen)]) catch { std.Malformed { .. } => return .None }
+    let data = std.bytes.Bytes.with_capacity(payload.len() - (4 + mlen))
+    if 4 + mlen < payload.len() {
+        data.push_bytes(payload[(4 + mlen)..payload.len()])
+    }
+    .Some(BlobParts { meta_json: meta, data: data })
+}
+
+// Constant-time byte slice equality for auth token comparison
+pub fn ct_eq_str(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0
+}
+
+// Compact JSON string quoting helper
+pub fn json_quote(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len() + 8)
+    std.json.push_str(mut b, s)
+    b.to_str() catch { std.Malformed { .. } => "\"\"" }
+}
+
+// POSIX single-quote shell escaping
+pub fn shlex_quote(s: str) -> str {
+    if s.is_empty() {
+        return "''"
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    out.push_byte(39u8) // '\''
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c == 39u8 {
+            out.push_str("'\"'\"'")
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte(39u8)
+    out.to_str() catch { std.Malformed { .. } => "''" }
+}
+
+pub fn json_str_or(cur: std.json.Cursor, key: str, default: str) -> str {
+    let opt = cur.opt_str(key) catch { std.json.Bad { .. } => .None }
+    match opt {
+        .Some(s) => s,
+        .None => default.clone(),
+    }
+}
+
+pub fn utf8_opt(b: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(b)?)
+    } catch {
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None
+        std.Malformed { .. } => .None
+    }
+}
+
+pub fn write_stdout_str(s: str) needs { std.sys.Stdio } {
+    let _ = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.of_str(s)) catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn mkdir_all_ok(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn write_file_ok(path: str, data: Vec<u8>) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write(path, data)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn remove_tree_ok(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.remove_tree(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+}
+
+pub fn close_signals_opt(move opt: Option<std.sys.SignalWatcher>) needs { std.sys.Signals } {
+    match move opt {
+        .Some(w) => {
+            let _ = try {
+                std.sys.Signals.close(move w)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        .None => (),
+    }
+}
+
+pub fn close_fd_opt(move opt: Option<std.os.Fd>) needs { std.sys.Fs } {
+    match move opt {
+        .Some(f) => {
+            let _ = try {
+                std.sys.Fs.close(move f)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+        }
+        .None => (),
+    }
+}

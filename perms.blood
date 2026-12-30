@@ -1,0 +1,387 @@
+namespace agy_jump;
+
+// Path translation and Antigravity `command(...)` Deny > Ask > Allow evaluator.
+
+@derive(std.Eq)
+pub enum PermDecision {
+    Deny { reason: str },
+    Ask { reason: str },
+    Allow,
+    Defer,
+}
+
+@derive(std.Json)
+pub struct PermRules {
+    pub allow: Vec<str> = [],
+    pub ask: Vec<str> = [],
+    pub deny: Vec<str> = [],
+}
+
+pub fn is_file_tool(name: str) -> bool {
+    match name {
+        "read_file" | "write_file" | "edit_file" | "view_file" | "write_to_file"
+        | "replace_file_content" | "multi_replace_file_content" | "list_dir"
+        | "find_by_name" | "grep_search" | "sed_file" | "notebook_edit" => true,
+        _ => false,
+    }
+}
+
+pub fn trim_trailing_slash(p: str) -> str {
+    if p.len() <= 1 {
+        return p.clone()
+    }
+    let end = p.len()
+    while end > 1 && p.byte(end - 1) == 47u8 {
+        end -= 1
+    }
+    p[0..end]
+}
+
+pub struct PathMapCtx {
+    pub remote_cwd: str,
+    pub remote_home: str,
+    pub stable_ws: str,
+    pub mnt_fs: str,
+    pub artifact_dir: str,
+    pub local_home: str,
+}
+
+pub struct MountTextCtx {
+    pub remote_cwd: str,
+    pub stable_ws: str,
+    pub mnt_fs: str,
+}
+
+pub fn map_remote_to_local_path(raw_path: str, ctx: PathMapCtx) -> str {
+    if raw_path.is_empty() {
+        return raw_path.clone()
+    }
+    let path = if raw_path == "~" {
+        if ctx.remote_home.is_empty() { "/" } else { ctx.remote_home.clone() }
+    } else if raw_path.starts_with("~/") {
+        let rh = trim_trailing_slash(ctx.remote_home)
+        let tail = raw_path[1..raw_path.len()]
+        "$rh$tail"
+    } else {
+        raw_path.clone()
+    }
+
+    if !path.starts_with("/") {
+        return path
+    }
+    if path == ctx.stable_ws || path.starts_with("${ctx.stable_ws}/") || path == ctx.mnt_fs || path.starts_with("${ctx.mnt_fs}/") {
+        return path
+    }
+    if !ctx.artifact_dir.is_empty() && (path == ctx.artifact_dir || path.starts_with("${ctx.artifact_dir}/")) {
+        return path
+    }
+    let lh = trim_trailing_slash(ctx.local_home)
+    let local_gemini = "$lh/.gemini"
+    let local_agents = "$lh/.agents"
+    if path == local_gemini || path.starts_with("$local_gemini/") || path == local_agents || path.starts_with("$local_agents/") {
+        return path
+    }
+
+    let norm_rcwd = trim_trailing_slash(ctx.remote_cwd)
+    if norm_rcwd != "/" {
+        if path == norm_rcwd {
+            return ctx.stable_ws.clone()
+        }
+        if path.starts_with("$norm_rcwd/") {
+            let suffix = path[norm_rcwd.len()..path.len()]
+            return "${ctx.stable_ws}$suffix"
+        }
+    }
+    "${ctx.mnt_fs}$path"
+}
+
+pub fn map_local_to_remote_text(text: str, ctx: MountTextCtx) -> str {
+    let out = text.clone()
+    if !ctx.stable_ws.is_empty() {
+        out = out.replace(ctx.stable_ws, ctx.remote_cwd)
+    }
+    if !ctx.mnt_fs.is_empty() {
+        out = out.replace("${ctx.mnt_fs}/", "/")
+        out = out.replace(ctx.mnt_fs, "/")
+    }
+    out
+}
+
+pub fn split_shell_segments(cmd: str) -> Vec<str> {
+    let segs: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let quote: u8 = 0
+    let i: u64 = 0
+    let n = cmd.len()
+    while i < n {
+        let ch = cmd.byte(i)
+        if quote != 0 {
+            cur.push_byte(ch)
+            if ch == 92u8 && quote == 34u8 && i + 1 < n {
+                i += 1
+                cur.push_byte(cmd.byte(i))
+            } else if ch == quote {
+                quote = 0
+            }
+            i += 1
+            continue
+        }
+        if ch == 39u8 || ch == 34u8 {
+            quote = ch
+            cur.push_byte(ch)
+            i += 1
+            continue
+        }
+        if ch == 92u8 && i + 1 < n {
+            cur.push_byte(ch)
+            cur.push_byte(cmd.byte(i + 1))
+            i += 2
+            continue
+        }
+        if i + 1 < n && ((ch == 38u8 && cmd.byte(i + 1) == 38u8) || (ch == 124u8 && cmd.byte(i + 1) == 124u8)) {
+            let s = (utf8_opt(cur.view_of()) ?? "").trim()
+            if !s.is_empty() {
+                segs.push(s)
+            }
+            cur.clear()
+            i += 2
+            continue
+        }
+        if ch == 59u8 || ch == 124u8 || ch == 10u8 {
+            let s = (utf8_opt(cur.view_of()) ?? "").trim()
+            if !s.is_empty() {
+                segs.push(s)
+            }
+            cur.clear()
+            i += 1
+            continue
+        }
+        cur.push_byte(ch)
+        i += 1
+    }
+    let tail = (utf8_opt(cur.view_of()) ?? "").trim()
+    if !tail.is_empty() {
+        segs.push(tail)
+    }
+    segs
+}
+
+pub fn shlex_split_simple(s: str) -> Vec<str> {
+    let toks: Vec<str> = []
+    let cur = std.bytes.Bytes.new()
+    let has_tok = false
+    let quote: u8 = 0
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let ch = s.byte(i)
+        if quote != 0 {
+            if ch == quote {
+                quote = 0
+            } else if ch == 92u8 && quote == 34u8 && i + 1 < n {
+                i += 1
+                cur.push_byte(s.byte(i))
+            } else {
+                cur.push_byte(ch)
+            }
+            i += 1
+            continue
+        }
+        if ch == 32u8 || ch == 9u8 || ch == 10u8 || ch == 13u8 {
+            if has_tok {
+                toks.push(utf8_opt(cur.view_of()) ?? "")
+                cur.clear()
+                has_tok = false
+            }
+            i += 1
+            continue
+        }
+        has_tok = true
+        if ch == 39u8 || ch == 34u8 {
+            quote = ch
+            i += 1
+            continue
+        }
+        if ch == 92u8 && i + 1 < n {
+            i += 1
+            cur.push_byte(s.byte(i))
+            i += 1
+            continue
+        }
+        cur.push_byte(ch)
+        i += 1
+    }
+    if has_tok {
+        toks.push(utf8_opt(cur.view_of()) ?? "")
+    }
+    toks
+}
+
+priv fn has_shell_expansion(seg: str) -> bool {
+    seg.contains("$(")
+        || seg.contains("`")
+        || seg.contains("<(")
+        || seg.contains(">(")
+        || seg.contains("{")
+        || seg.contains("}")
+}
+
+priv fn is_env_assignment(tok: str) -> bool {
+    let eq = tok.find("=") catch { NotFound { .. } => return false }
+    if eq == 0 {
+        return false
+    }
+    let first = tok.byte(0)
+    let ok_first = (first >= 65u8 && first <= 90u8) || (first >= 97u8 && first <= 122u8) || first == 95u8
+    if !ok_first {
+        return false
+    }
+    for i in 1..eq {
+        let c = tok.byte(i)
+        let ok = (c >= 65u8 && c <= 90u8) || (c >= 97u8 && c <= 122u8) || (c >= 48u8 && c <= 57u8) || c == 95u8
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_hijack_env(toks: Vec<str>) -> bool {
+    for i in 0..toks.len() {
+        let t = toks[i]
+        if t.starts_with("PATH=")
+            || t.starts_with("HOME=")
+            || t.starts_with("LD_")
+            || t.starts_with("DYLD_")
+            || t.starts_with("BASH_ENV=")
+            || t.starts_with("GIT_CONFIG")
+            || t.starts_with("GIT_SSH_COMMAND=")
+            || t.starts_with("GIT_EXTERNAL_DIFF=")
+            || t.starts_with("NODE_OPTIONS=")
+            || t.starts_with("PYTHONPATH=")
+            || t.starts_with("LESSOPEN=")
+        {
+            return true
+        }
+    }
+    false
+}
+
+priv fn regex_full_match(pattern: str, text: str) -> bool {
+    let anchored = "^(?:$pattern)$"
+    let m = try {
+        regex.Matcher.compile(anchored, regex.CompileOptions {})?
+    } catch {
+        regex.Refused { .. } => return false
+    }
+    m.matches(text)
+}
+
+priv fn rule_matches_segment(target: str, seg: str, strict_allow: bool) -> bool {
+    if target == "*" {
+        return true
+    }
+    if target.starts_with("regex:") {
+        let pat = target[6..target.len()]
+        return regex_full_match(pat, seg)
+    }
+    let seg_toks = shlex_split_simple(seg)
+    if strict_allow && (has_shell_expansion(seg) || has_hijack_env(seg_toks)) {
+        return seg == target
+    }
+    let rule_toks = shlex_split_simple(target)
+    if rule_toks.is_empty() {
+        return false
+    }
+    let idx: u64 = 0
+    while idx < seg_toks.len() && is_env_assignment(seg_toks[idx]) {
+        idx += 1
+    }
+    if seg_toks.len() - idx < rule_toks.len() {
+        return false
+    }
+    for j in 0..rule_toks.len() {
+        if seg_toks[idx + j] != rule_toks[j] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn extract_command_targets(rules: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..rules.len() {
+        let r = rules[i]
+        if r.starts_with("command(") && r.ends_with(")") && r.len() >= 10 {
+            out.push(r[8..(r.len() - 1)].clone())
+        }
+    }
+    out
+}
+
+pub fn evaluate_command_permissions(orig_cmd: str, perms_json: str) -> PermDecision {
+    if perms_json.is_empty() {
+        return .Defer
+    }
+    let rules = try {
+        std.json.decode<PermRules>(perms_json)?
+    } catch {
+        std.json.Bad { .. } => return .Defer
+    }
+    let deny_t = extract_command_targets(rules.deny)
+    let ask_t = extract_command_targets(rules.ask)
+    let allow_t = extract_command_targets(rules.allow)
+
+    let segs = split_shell_segments(orig_cmd)
+    let trimmed = orig_cmd.trim()
+    if segs.is_empty() && !trimmed.is_empty() {
+        segs.push(trimmed.clone())
+    }
+
+    // Deny > Ask > Allow
+    for i in 0..deny_t.len() {
+        let t = deny_t[i]
+        if t == "*" || (t.starts_with("regex:") && rule_matches_segment(t, trimmed, false)) {
+            return .Deny { reason: "Command denied by rule command($t)" }
+        }
+        for j in 0..segs.len() {
+            if rule_matches_segment(t, segs[j], false) {
+                return .Deny { reason: "Command denied by rule command($t)" }
+            }
+        }
+    }
+
+    for i in 0..ask_t.len() {
+        let t = ask_t[i]
+        if t == "*" || (t.starts_with("regex:") && rule_matches_segment(t, trimmed, false)) {
+            return .Ask { reason: "Requires approval by rule command($t)" }
+        }
+        for j in 0..segs.len() {
+            if rule_matches_segment(t, segs[j], false) {
+                return .Ask { reason: "Requires approval by rule command($t)" }
+            }
+        }
+    }
+
+    if !allow_t.is_empty() && !segs.is_empty() {
+        let all_ok = for j in 0..segs.len() {
+            let matched = for i in 0..allow_t.len() {
+                if rule_matches_segment(allow_t[i], segs[j], true) {
+                    break true
+                }
+            } else {
+                false
+            }
+            if !matched {
+                break false
+            }
+        } else {
+            true
+        }
+        if all_ok {
+            return .Allow
+        }
+    }
+
+    .Defer
+}

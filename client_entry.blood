@@ -1,0 +1,11 @@
+namespace agy_jump.client;
+
+// Dedicated standalone jump client binary entry point (`agy` on ssh jump).
+// Does not depend on `pty`, so its ELF binary links only against GLIBC <= 2.34
+// and runs natively on Linux distros with glibc 2.34+.
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks, std.os.Libc, agy_jump.Posix } {
+        agy_jump.run_client(std.os.args())
+    }
+}

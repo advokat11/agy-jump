@@ -1,0 +1,68 @@
+namespace agy_jump;
+
+// Unit tests for protocol framing, path mapping, permissions, and FUSE dirent packing.
+
+test "frame encode and blob pack roundtrip" {
+    let payload = pack_blob_msg("{\"op\":\"read\"}", std.bytes.of_str("hello").view_of())
+    let parts_opt = unpack_blob_msg(payload.view_of())
+    assert(parts_opt.is_some())
+    if parts_opt is .Some(p) {
+        assert(p.meta_json == "{\"op\":\"read\"}")
+        let s = utf8_opt(p.data.view_of()) ?? ""
+        assert(s == "hello")
+    }
+    let fr = encode_frame(MSG_FS_REQ, 42u32, payload.view_of())
+    let v = fr.view_of()
+    assert(v[0] == MSG_FS_REQ)
+    assert(be_u32(v, 1) == 42u32)
+    assert(be_u32(v, 5).to_u64() == payload.len())
+}
+
+test "constant-time string compare and shlex_quote" {
+    assert(ct_eq_str("secret123", "secret123"))
+    assert(!ct_eq_str("secret123", "secret124"))
+    assert(!ct_eq_str("short", "longer"))
+    assert(shlex_quote("a'b") == "'a'\"'\"'b'")
+    assert(shlex_quote("hello world") == "'hello world'")
+}
+
+test "path mapping between jump and local FUSE mounts" {
+    let ctx = PathMapCtx {
+        remote_cwd: "/home/alice/proj",
+        remote_home: "/home/alice",
+        stable_ws: "/home/alice/.cache/agy-jump/ws/remote/proj-1234",
+        mnt_fs: "/run/user/1000/agy-jump/s1/mnt/fs",
+        artifact_dir: "/home/alice/.gemini/antigravity-cli/brain/cid",
+        local_home: "/home/alice",
+    }
+    let p1 = map_remote_to_local_path("/home/alice/proj/src/a.py", ctx)
+    assert(p1 == "/home/alice/.cache/agy-jump/ws/remote/proj-1234/src/a.py")
+
+    let p2 = map_remote_to_local_path("/etc/hostname", ctx)
+    assert(p2 == "/run/user/1000/agy-jump/s1/mnt/fs/etc/hostname")
+
+    let p3 = map_remote_to_local_path("/home/alice/.gemini/antigravity-cli/brain/cid/notes.md", ctx)
+    assert(p3 == "/home/alice/.gemini/antigravity-cli/brain/cid/notes.md")
+}
+
+test "command permission evaluation Deny > Ask > Allow + regex" {
+    let rules = "{\"allow\":[\"command(hostname)\",\"command(git status)\",\"command(regex:echo [a-z]+)\"],\"ask\":[\"command(git push)\"],\"deny\":[\"command(id)\",\"command(rm -rf)\"]}"
+    assert(evaluate_command_permissions("id", rules) is .Deny { .. })
+    assert(evaluate_command_permissions("hostname && id", rules) is .Deny { .. })
+    assert(evaluate_command_permissions("git push origin main", rules) is .Ask { .. })
+    assert(evaluate_command_permissions("hostname", rules) == .Allow)
+    assert(evaluate_command_permissions("git status && echo hello", rules) == .Allow)
+    assert(evaluate_command_permissions("hostname $(whoami)", rules) == .Defer)
+}
+
+test "FUSE dirent 8-byte alignment packing and err header" {
+    let buf = std.bytes.Bytes.new()
+    assert(pack_fuse_dirent(mut buf, 2u64, 1u64, "ws", S_IFDIR, 256))
+    assert(buf.len() == 32u64)
+    assert(pack_fuse_dirent(mut buf, 3u64, 2u64, "longfilename.txt", S_IFREG, 256))
+    assert(buf.len() % 8u64 == 0u64)
+    let eh = fuse_err_header(99u64, 2i32) // -ENOENT = -2 = 0xFFFFFFFE
+    assert(le_u32(eh.view_of(), 0) == 16u32)
+    assert(le_u32(eh.view_of(), 4) == 4294967294u32)
+    assert(le_u64(eh.view_of(), 8) == 99u64)
+}
